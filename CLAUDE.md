@@ -38,7 +38,7 @@ Roles live in `.claude/agents/`: `product-owner`, `developer`, `qa-tester`.
 ### Flow
 1. PO triages community issues, writes tickets (`status:todo`), answers QA findings, sets priorities.
 2. Developer takes the top ticket, works on branch `ticket/<n>-<slug>`, opens a PR with "Closes #<n>",
-   sets `status:ready-for-qa`. Never pushes to main, never merges.
+   sets `status:ready-for-qa`. Never pushes to master, never merges.
 3. QA checks out the PR branch, verifies every criterion, comments the report on the PR, sets `status:done` or
    `status:rejected`.
 4. Peter reviews and merges PRs. Merging closes the ticket (and the community issue it came from).

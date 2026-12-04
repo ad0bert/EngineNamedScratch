@@ -40,7 +40,9 @@
       "Bash(gh api *secrets*)",
       "Bash(gh repo *)",
       "Bash(gh pr merge*)",
+      "Bash(git push *master*)",
       "Bash(git push *main*)",
+      "Bash(git push origin HEAD*)",
       "Bash(git push --force*)",
       "Bash(git push -f*)",
       "Bash(git push *--force*)"
