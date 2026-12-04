@@ -4,7 +4,11 @@
       {
         "matcher": "startup|resume",
         "hooks": [
-          { "type": "command", "command": "bash \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/ensure-jdk25.sh", "timeout": 300 }
+          {
+            "type": "command",
+            "command": "bash \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/ensure-jdk25.sh",
+            "timeout": 300
+          }
         ]
       }
     ]
@@ -28,7 +32,13 @@
       "Bash(git add*)",
       "Bash(git commit*)",
       "Bash(git push -u origin ticket/*)",
-      "Bash(git push origin ticket/*)"
+      "Bash(git push origin ticket/*)",
+      "Bash(gh api repos/ad0bert/EngineNamedScratch/releases*)",
+      "Bash(gh api \"repos/ad0bert/EngineNamedScratch/releases*)",
+      "Bash(gh api repos/ad0bert/EngineNamedScratch/tags*)",
+      "Bash(gh api repos/ad0bert/EngineNamedScratch/compare/*)",
+      "Bash(git push -u origin release/*)",
+      "Bash(git push origin release/*)"
     ],
     "deny": [
       "Bash(gh api *DELETE*)",
@@ -45,7 +55,20 @@
       "Bash(git push origin HEAD*)",
       "Bash(git push --force*)",
       "Bash(git push -f*)",
-      "Bash(git push *--force*)"
+      "Bash(git push *--force*)",
+      "Bash(git tag *)",
+      "Bash(git push *refs/tags*)",
+      "Bash(git push --tags*)",
+      "Bash(git push *--tags*)",
+      "Bash(git push origin v*)",
+      "Bash(gh release *)",
+      "Bash(gh api *releases*-f*)",
+      "Bash(gh api *releases*--method*)",
+      "Bash(gh api --method*releases*)",
+      "Bash(gh api *releases*-F*)",
+      "Bash(gh api *git/refs*)",
+      "Bash(gh api *git/tags*)",
+      "Bash(gh api *dispatches*)"
     ]
   }
 }

@@ -14,7 +14,8 @@ Java 25 / Maven multi-module game engine. Read README.md (layout, Run, Architect
 
 ## Conventions
 - UTF-8, 2-space indent, final newline (.editorconfig). Lombok is available.
-- Public API changes need javadoc, a README update and a line in the next `builds/release-notes/` file.
+- Public API changes need javadoc, a README update, an `api:addition` / `api:breaking` label on the ticket and a
+  "Release note" section in the PR. Release notes files are written at release time (see Releases).
 - Never commit `target/`, jars or `demo-scene.json`.
 
 ## Agent workflow (PO -> Developer -> QA), runs in Claude Code cloud sessions
@@ -34,6 +35,8 @@ Roles live in `.claude/agents/`: `product-owner`, `developer`, `qa-tester`.
 | `status:rejected` | QA failed it: back to the developer (report on the PR) |
 | `status:blocked` | unclear or impossible: back to the PO |
 | `triaged` | a community issue the PO has answered |
+| `api:addition`, `api:breaking` | the ticket adds public API / changes existing public API (drives the version bump) |
+| `release` | the one open release proposal, kept up to date by the PO |
 
 ### Flow
 1. PO triages community issues, writes tickets (`status:todo`), answers QA findings, sets priorities.
@@ -42,6 +45,21 @@ Roles live in `.claude/agents/`: `product-owner`, `developer`, `qa-tester`.
 3. QA checks out the PR branch, verifies every criterion, comments the report on the PR, sets `status:done` or
    `status:rejected`.
 4. Peter reviews and merges PRs. Merging closes the ticket (and the community issue it came from).
+
+### Releases
+- Versions are `MAJOR.MINOR.PATCH`, tags `v<version>`. Pushing a tag runs `.github/workflows/release.yml`
+  (GitHub Packages + GitHub release with notes from `builds/release-notes/<tag>.md`). Only Peter pushes tags.
+- Bumps while the version is 0.x: a merged `api:breaking` or a new feature (`type:story`, `api:addition`) ->
+  next minor (0.10.0 -> 0.11.0); only fixes, docs and internal changes -> next patch (0.10.0 -> 0.10.1).
+  From 1.0 on: breaking -> major, feature -> minor, fix -> patch. Going to 1.0 is Peter's call; the PO may
+  propose it when the API is stable.
+- master's pom version is the next planned version with `-SNAPSHOT`.
+- Flow: the PO keeps one open `release` issue with the proposed version, the reasons, included PRs and draft notes
+  -> Peter approves (comment) -> the developer agent prepares `release/v<X.Y.Z>` (notes file, releaseHistory.txt,
+  pom SNAPSHOT version) as a PR -> Peter merges and pushes the tag -> the PO closes the issue.
+- Release checklist (in the release issue): all included PRs merged; `mvn test` green on master; notes file and
+  releaseHistory.txt in the release PR; breaking changes have migration notes; release PR merged; tag pushed;
+  workflow green; issue closed.
 
 ### Running a sprint (cloud session at claude.ai/code on this repository)
 > Run one sprint. 1) Use the product-owner agent to triage open GitHub issues and update the backlog, with at most

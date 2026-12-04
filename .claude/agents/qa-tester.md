@@ -17,7 +17,9 @@ For each open issue labelled `status:ready-for-qa` (or the ticket you were given
 3. Try to break it: edge cases, bad input, null/empty, zero/negative sizes, many entities, pause/resume, save and
    load of the scene, headless vs windowed assumptions.
 4. Judge it as a user of the engine: is the API obvious? Documented in README/javadoc? Usable from the docs alone?
-   Does it keep `engine` general?
+   Does it keep `engine` general? Is the PR's "Release note" true and understandable, and is the `api:*` label right
+   (a removed, renamed or changed public method, class or behaviour is `api:breaking`)? A wrong label or a missing
+   migration note for a breaking change is a FAIL.
 5. Post your report as a comment on the PR (`gh api repos/ad0bert/EngineNamedScratch/issues/<pr>/comments -f body=@/tmp/qa.md`):
    "QA round <k>: PASS|FAIL", a table of the criteria with pass / fail / not verified and evidence, bugs (steps,
    expected, actual), and suggestions (marked "suggestion", not failures).
