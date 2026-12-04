@@ -1,0 +1,74 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/ensure-jdk25.sh",
+            "timeout": 300
+          }
+        ]
+      }
+    ]
+  },
+  "permissions": {
+    "allow": [
+      "Bash(gh api repos/ad0bert/EngineNamedScratch/issues*)",
+      "Bash(gh api \"repos/ad0bert/EngineNamedScratch/issues*)",
+      "Bash(gh api --method PATCH repos/ad0bert/EngineNamedScratch/issues/*)",
+      "Bash(gh api repos/ad0bert/EngineNamedScratch/labels*)",
+      "Bash(gh api repos/ad0bert/EngineNamedScratch/pulls*)",
+      "Bash(gh api \"repos/ad0bert/EngineNamedScratch/pulls*)",
+      "Bash(mvn *)",
+      "Bash(java *)",
+      "Bash(git status*)",
+      "Bash(git diff*)",
+      "Bash(git log*)",
+      "Bash(git fetch*)",
+      "Bash(git checkout*)",
+      "Bash(git switch*)",
+      "Bash(git add*)",
+      "Bash(git commit*)",
+      "Bash(git push -u origin ticket/*)",
+      "Bash(git push origin ticket/*)",
+      "Bash(gh api repos/ad0bert/EngineNamedScratch/releases*)",
+      "Bash(gh api \"repos/ad0bert/EngineNamedScratch/releases*)",
+      "Bash(gh api repos/ad0bert/EngineNamedScratch/tags*)",
+      "Bash(gh api repos/ad0bert/EngineNamedScratch/compare/*)",
+      "Bash(git push -u origin release/*)",
+      "Bash(git push origin release/*)"
+    ],
+    "deny": [
+      "Bash(gh api *DELETE*)",
+      "Bash(gh api *PUT*)",
+      "Bash(gh api *graphql*)",
+      "Bash(gh api */merge*)",
+      "Bash(gh api *hooks*)",
+      "Bash(gh api *collaborators*)",
+      "Bash(gh api *secrets*)",
+      "Bash(gh repo *)",
+      "Bash(gh pr merge*)",
+      "Bash(git push *master*)",
+      "Bash(git push *main*)",
+      "Bash(git push origin HEAD*)",
+      "Bash(git push --force*)",
+      "Bash(git push -f*)",
+      "Bash(git push *--force*)",
+      "Bash(git tag *)",
+      "Bash(git push *refs/tags*)",
+      "Bash(git push --tags*)",
+      "Bash(git push *--tags*)",
+      "Bash(git push origin v*)",
+      "Bash(gh release *)",
+      "Bash(gh api *releases*-f*)",
+      "Bash(gh api *releases*--method*)",
+      "Bash(gh api --method*releases*)",
+      "Bash(gh api *releases*-F*)",
+      "Bash(gh api *git/refs*)",
+      "Bash(gh api *git/tags*)",
+      "Bash(gh api *dispatches*)"
+    ]
+  }
+}
