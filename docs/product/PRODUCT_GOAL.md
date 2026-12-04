@@ -83,7 +83,7 @@ small, readable, fully testable headless, and pleasant to depend on from Maven.*
 12. **Tooling.** In-game console with console variables (all `engine.*` properties settable at run time), GPU
     timings in the profiler, a frame/debug-draw inspector, crash reports with logs, screenshot-diff visual
     regression tests in CI. Later: a scene editor (entity tree, inspector, gizmos, play-in-editor) built with the
-    engine's own UI, as a separate module. *This revisits the "Editor tooling" non-goal; Peter decides when.*
+    engine's own UI, as a separate module.
     *Done when:* a level from a sample game can be built and saved in the editor without code.
 13. **Online and platforms.** Dedicated server packaging, NAT traversal or relay, lobby/matchmaking hooks, and a
     platform-services plugin API (achievements, cloud saves, rich presence) with a Steamworks plugin outside
@@ -103,4 +103,3 @@ small, readable, fully testable headless, and pleasant to depend on from Maven.*
 ## Non-goals
 - Genre-specific features in `engine` (they belong in `kits`).
 - New heavyweight dependencies without Peter's approval.
-- Editor tooling / visual editor (for now).
