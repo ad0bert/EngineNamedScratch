@@ -35,6 +35,7 @@ Roles live in `.claude/agents/`: `product-owner`, `developer`, `qa-tester`.
 | `status:rejected` | QA failed it: back to the developer (report on the PR) |
 | `status:blocked` | unclear or impossible: back to the PO |
 | `triaged` | a community issue the PO has answered |
+| `from:AISlopTeroids` | a request from the AISlopTeroids game's PO agent, copied here by that repository's Action |
 | `api:addition`, `api:breaking` | the ticket adds public API / changes existing public API (drives the version bump) |
 | `release` | the one open release proposal, kept up to date by the PO |
 
