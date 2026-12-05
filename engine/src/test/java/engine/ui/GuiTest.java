@@ -9,6 +9,8 @@ import java.util.List;
 
 import org.junit.jupiter.api.Test;
 
+import com.jogamp.newt.event.KeyEvent;
+
 import engine.input.InputState;
 import engine.render.UiCanvas;
 import engine.render.UiFont;
@@ -430,5 +432,172 @@ class GuiTest {
     frame(() -> this.gui.paragraph("the quick brown fox jumps over the lazy dog and keeps on running"));
     assertEquals(List.of("the quick brown fox", "jumps over the lazy dog", "and keeps on running"),
         this.canvas.texts.subList(1, this.canvas.texts.size()));
+  }
+
+  // ---- wrapping text areas -----------------------------------------------------------------------------------
+
+  // a text area in the 200 px panel: 188 px wide, the text inside 176 px or 22 characters, starting at 22, FIRST_Y + 6
+  private static final float AREA_X = 22f;
+  private static final float AREA_Y = FIRST_Y + 6f;
+  private static final String FOX = "the quick brown fox jumps over the lazy dog";
+  // wrapped: "the quick brown fox" (0..19), "jumps over the lazy" (20..39), "dog" (40..43)
+
+  private void clickAt(float x, float y) {
+    pointAt(x, y);
+    this.input.mouseButton(InputState.BUTTON_LEFT, true);
+    this.input.mouseButton(InputState.BUTTON_LEFT, false);
+  }
+
+  /** The point of character {@code column} on visual line {@code line} of the area (before any scrolling). */
+  private void clickInArea(int column, int line) {
+    clickAt(AREA_X + column * 8f + 1f, AREA_Y + line * 16f + 8f);
+  }
+
+  private boolean drewRect(float x, float y, float w, float h) {
+    for (final float[] r : this.canvas.rects) {
+      if (r[0] == x && r[1] == y && r[2] == w && r[3] == h) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  @Test
+  void textAreasWrapLongLinesAtWords() {
+    frame(() -> this.gui.textArea("Notes", FOX, 3));
+    final var lines = this.canvas.texts.subList(1, this.canvas.texts.size()); // after the panel title
+    assertEquals(List.of("the quick brown fox", "jumps over the lazy", "dog"), lines);
+    for (final String line : lines) {
+      assertTrue(line.length() * 8f <= 176f, "no line wider than the area: " + line);
+    }
+    assertEquals(TextWrap.wrap(FOX, 176f, s -> s.length() * 8f), lines, "the same rule as TextWrap.wrap");
+  }
+
+  @Test
+  void wrappingAddsNoLineBreaksToTheText() {
+    final String[] text = { "" };
+    final Runnable ui = () -> text[0] = this.gui.textArea("Notes", text[0], 3);
+    clickInArea(0, 0);
+    frame(ui);
+    for (char c : FOX.toCharArray()) {
+      this.input.typed(c);
+    }
+    frame(ui);
+    assertEquals(FOX, text[0], "soft wraps only");
+    assertEquals(List.of("the quick brown fox", "jumps over the lazy", "dog"),
+        this.canvas.texts.subList(1, this.canvas.texts.size()));
+    type('\n', 'x');
+    frame(ui);
+    assertEquals(FOX + "\nx", text[0], "Enter still starts a new line");
+  }
+
+  @Test
+  void upAndDownMoveBetweenVisualLines() {
+    final String[] text = { FOX };
+    final Runnable ui = () -> text[0] = this.gui.textArea("Notes", text[0], 3);
+    clickInArea(2, 2); // after "do" on the third visual line
+    frame(ui);
+    type(InputState.KEY_UP, 'X'); // the visual line above, nearest x: after "ju" (index 22), not the text's start
+    frame(ui);
+    assertEquals("the quick brown fox juXmps over the lazy dog", text[0]);
+    type(InputState.KEY_UP, 'Y'); // after "jux" (24 px): after "the" on the first line
+    frame(ui);
+    assertEquals("theY quick brown fox juXmps over the lazy dog", text[0]);
+    type(InputState.KEY_DOWN, InputState.KEY_DOWN, 'Z'); // 32 px: "juXm", then "dog" is only 24 px wide
+    frame(ui);
+    assertEquals("theY quick brown fox juXmps over the lazy dogZ", text[0]);
+    type(InputState.KEY_UP, (char) (InputState.KEY_UP + InputState.SHIFT), InputState.KEY_COPY);
+    frame(ui);
+    assertEquals(" quick brown fox juXm", this.clipboard.getText(), "Shift+Up selects to the line above");
+  }
+
+  @Test
+  void clicksAndSelectionFollowTheWrappedLines() {
+    final String[] text = { FOX };
+    final Runnable ui = () -> text[0] = this.gui.textArea("Notes", text[0], 3);
+    clickInArea(8, 1); // after "jumps ov" on the second visual line
+    frame(ui);
+    this.input.keyDown(KeyEvent.VK_SHIFT);
+    clickInArea(2, 2); // Shift+click after "do"
+    frame(ui);
+    this.input.keyUp(KeyEvent.VK_SHIFT);
+    type(InputState.KEY_COPY);
+    frame(ui);
+    assertEquals("er the lazy do", this.clipboard.getText());
+
+    // drag from the first visual line to the second
+    pointAt(AREA_X + 4 * 8f + 1f, AREA_Y + 8f); // after "the "
+    this.input.mouseButton(InputState.BUTTON_LEFT, true);
+    frame(ui);
+    pointAt(AREA_X + 5 * 8f + 1f, AREA_Y + 16f + 8f); // after "jumps"
+    frame(ui);
+    this.input.mouseButton(InputState.BUTTON_LEFT, false);
+    frame(ui);
+    type(InputState.KEY_COPY);
+    frame(ui);
+    assertEquals("quick brown fox jumps", this.clipboard.getText());
+    assertEquals(FOX, text[0]);
+  }
+
+  @Test
+  void aWrappingAreaScrollsVerticallyToTheCursorButNeverSideways() {
+    final String[] text = { FOX };
+    final Runnable ui = () -> text[0] = this.gui.textArea("Notes", text[0], 2);
+    frame(ui);
+    type('\t'); // keyboard focus: all selected, the cursor at the end on the third visual line
+    frame(ui);
+    // two lines tall, so the view is one line down: the first line's selection is drawn above the box, at x 22
+    assertTrue(drewRect(AREA_X, AREA_Y - 16f, 19 * 8f + 4f, 16f), "scrolled down one line, not sideways");
+    assertTrue(drewRect(AREA_X, AREA_Y + 16f, 3 * 8f, 16f), "the last line is visible");
+
+    // a click on the top visible line lands on the second visual line
+    clickInArea(5, 0);
+    frame(ui);
+    type('!');
+    frame(ui);
+    assertEquals("the quick brown fox jumps! over the lazy dog", text[0]);
+
+    type(InputState.KEY_UP, InputState.KEY_UP, (char) (InputState.KEY_RIGHT + InputState.SHIFT));
+    frame(ui); // the cursor went to the first line: the view scrolls back up
+    assertTrue(drewRect(AREA_X, AREA_Y, 8f, 16f), "the selected 't' on the first line, at the top");
+  }
+
+  @Test
+  void aWordLongerThanTheAreaIsBrokenInside() {
+    final var word = "abcdefghijklmnopqrstuvwxyz0123";
+    final String[] text = { "go " + word };
+    final Runnable ui = () -> text[0] = this.gui.textArea("Notes", text[0], 3);
+    frame(ui);
+    assertEquals(List.of("go", "abcdefghijklmnopqrstuv", "wxyz0123"),
+        this.canvas.texts.subList(1, this.canvas.texts.size()));
+    frame(() -> this.gui.paragraph(text[0]));
+    // the paragraph has the panel's full inner width (188 px): the same rule, a wider line
+    assertEquals(TextWrap.wrap(text[0], 188f, s -> s.length() * 8f),
+        this.canvas.texts.subList(1, this.canvas.texts.size()));
+
+    clickInArea(1, 2); // after "w" on the third line
+    frame(ui);
+    type(InputState.KEY_UP, 'X'); // after "a" on the second line
+    frame(ui);
+    assertEquals("go aXbcdefghijklmnopqrstuvwxyz0123", text[0]);
+  }
+
+  @Test
+  void anAreaWithoutWrappingScrollsSidewaysAsBefore() {
+    final String[] text = { FOX, FOX };
+    final Runnable ui = () -> {
+      text[0] = this.gui.textArea("Notes", text[0], 2, false);
+      text[1] = this.gui.textField("Field", text[1]);
+    };
+    frame(ui);
+    assertEquals(List.of(FOX, "Field", FOX), this.canvas.texts.subList(1, this.canvas.texts.size()),
+        "one unwrapped text each");
+    type('\t'); // focus the area: all selected, the cursor at the end of the 43 characters
+    frame(ui);
+    final float scrolled = 43 * 8f - 176f + 2f;
+    assertTrue(drewRect(AREA_X - scrolled, AREA_Y, 43 * 8f, 16f), "scrolled sideways to the cursor");
+    type(InputState.KEY_UP, '!'); // logical lines: up from the only line goes to the start
+    frame(ui);
+    assertEquals("!" + FOX, text[0]);
   }
 }
