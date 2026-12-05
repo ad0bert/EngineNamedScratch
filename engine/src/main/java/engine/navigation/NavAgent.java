@@ -1,6 +1,7 @@
 package engine.navigation;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import org.joml.Vector3f;
@@ -15,6 +16,16 @@ import engine.physics.CharacterController;
  * along the path itself, at the floor's height. It turns to face where it goes (about Y) when {@link #turn} is set.
  * It plans again when the destination changes, when it has made no progress for {@link #stuckTime} seconds, and
  * every {@link #repathInterval} seconds if that is above zero (for targets that move).
+ *
+ * <p>
+ * With {@link #avoidOthers} (the default) it steps around the other agents of the same grid instead of walking into
+ * them: each update it tries directions and speeds around the one to its next waypoint and takes the one that keeps
+ * clear of its neighbours (those within {@link #avoidanceRange}) for longest while turning least, sharing the effort
+ * with neighbours that avoid too (each takes half). It never steps closer to another agent than the two
+ * {@link #radius radii} together, nor onto a cell the grid does not report as walkable. Agents that have arrived, or
+ * do not avoid themselves, are still avoided by the others; a disabled agent, or one whose entity left the scene, is
+ * not. Neighbours are found through buckets of the grid's agents, not by looking at every agent, and only the ten
+ * nearest count.
  *
  * <p>
  * Positions are those of the entity's origin; {@link #footOffset} is how far its feet are below it (for a character
@@ -35,6 +46,19 @@ public class NavAgent extends Component {
   public boolean turn = true;
   /** How far the feet are below the entity origin; negative: work it out from a character controller's capsule. */
   public float footOffset = -1f;
+  /**
+   * Steers around the other agents of the same {@link NavGrid} (see the class description). False walks the path as
+   * if there were no other agents (the behaviour before avoidance existed); the others still avoid this one.
+   */
+  public boolean avoidOthers = true;
+  /**
+   * Its size on the XZ plane for avoidance, in metres; negative: work it out on the first update, from the
+   * {@link CapsuleCollider} of a {@link CharacterController} on the entity, else the grid's
+   * {@link NavGrid.Settings#agentRadius}.
+   */
+  public float radius = -1f;
+  /** Other agents nearer than this (between their edges, on the XZ plane) are steered around, in metres. */
+  public float avoidanceRange = 2f;
 
   private final Vector3f destination = new Vector3f();
   private boolean hasDestination;
@@ -47,6 +71,18 @@ public class NavAgent extends Component {
   private float bestDistance = Float.MAX_VALUE;
   private final Vector3f feet = new Vector3f();
   private final Vector3f move = new Vector3f();
+  /** Its velocity on the XZ plane chosen at the last update (zero when standing). */
+  private final Vector3f velocity = new Vector3f();
+  private final List<NavAgent> neighbours = new ArrayList<>();
+  private final Vector3f other = new Vector3f();
+  /** Positions of {@link #neighbours} on the XZ plane, taken once per update. */
+  private float[] nearX = new float[8];
+  private float[] nearZ = new float[8];
+  private final Vector3f probe = new Vector3f();
+  // bookkeeping of the grid's AgentIndex
+  int indexRound = Integer.MIN_VALUE;
+  long indexKey;
+  boolean indexed;
 
   public NavAgent(NavGrid grid) {
     this.grid = grid;
@@ -99,11 +135,17 @@ public class NavAgent extends Component {
       final var capsule = entity().findOrNull(CapsuleCollider.class);
       this.footOffset = capsule != null ? capsule.halfHeight + capsule.radius - capsule.offset.y : 0f;
     }
-    if (!this.hasDestination) {
-      return;
+    if (this.radius < 0f) {
+      final var capsule = body != null ? entity().findOrNull(CapsuleCollider.class) : null;
+      this.radius = capsule != null ? capsule.radius : this.grid.settings().agentRadius;
     }
     final var t = entity().transform();
     t.worldPosition(this.feet).sub(0f, this.footOffset, 0f);
+    this.grid.agents.track(this, this.feet.x, this.feet.z);
+    if (!this.hasDestination) {
+      this.velocity.zero();
+      return;
+    }
     this.sinceRepath += dt;
     if (this.needsPath || this.repathInterval > 0f && this.sinceRepath >= this.repathInterval) {
       plan();
@@ -140,15 +182,27 @@ public class NavAgent extends Component {
       return;
     }
     this.move.mul(this.speed / len);
+    final boolean walking = body != null && body.isEnabled();
+    // how long the chosen velocity is applied: a step, or less to stop on the target
+    final float stepLen = Math.min(len, this.speed * dt) / this.speed;
+    if (this.avoidOthers && this.speed > 0f) {
+      avoid(walking ? dt : stepLen);
+    }
+    this.velocity.set(this.move);
+    if (this.move.x == 0f && this.move.z == 0f) {
+      if (walking) {
+        body.walk(this.move);
+      }
+      return; // nowhere safe to go this step
+    }
     if (this.turn) {
       t.rotation().identity().rotateY((float) Math.atan2(-this.move.x, -this.move.z));
     }
-    if (body != null && body.isEnabled()) {
+    if (walking) {
       body.walk(this.move);
       return;
     }
     // no body: slide along the path on the floors
-    final float stepLen = Math.min(len, this.speed * dt) / this.speed;
     t.position().add(this.move.x * stepLen, 0f, this.move.z * stepLen);
     this.feet.add(this.move.x * stepLen, 0f, this.move.z * stepLen);
     final float floor = this.grid.floorHeight(this.feet);
@@ -165,7 +219,187 @@ public class NavAgent extends Component {
     this.sinceProgress = 0f;
   }
 
+  // ---- avoidance ------------------------------------------------------------------------------------------------
+
+  /** Directions tried, in degrees from the way to the waypoint; the same side first on every agent. */
+  private static final float[] ANGLES = { 0f, -15f, 15f, -30f, 30f, -45f, 45f, -60f, 60f, -75f, 75f, -90f, 90f,
+      -110f, 110f, -135f, 135f, -160f, 160f, 180f };
+  private static final float[] COS = new float[ANGLES.length];
+  private static final float[] SIN = new float[ANGLES.length];
+  static {
+    for (int i = 0; i < ANGLES.length; i++) {
+      COS[i] = (float) Math.cos(Math.toRadians(ANGLES[i]));
+      SIN[i] = (float) Math.sin(Math.toRadians(ANGLES[i]));
+    }
+  }
+  /** Speeds tried, as parts of {@link #speed}. */
+  private static final float[] SPEEDS = { 1f, 0.5f };
+  /** Look-ahead for collisions, in seconds: later ones do not matter yet. */
+  private static final float HORIZON = 2f;
+  /** Weight of an early collision against turning away from the waypoint (seconds). */
+  private static final float URGENCY = 0.5f;
+  /** Only this many of the nearest neighbours are steered around (the crowd beyond them is hidden by them). */
+  private static final int MAX_NEIGHBOURS = 10;
+  /** Room kept between agents beyond their radii when looking ahead, in metres. */
+  private static final float MARGIN = 0.1f;
+
+  /**
+   * Replaces {@link #move} (the velocity to the waypoint) by the best safe one among the samples, given the
+   * neighbours; {@code time} is how long the velocity is applied. Leaves it alone when nobody is near.
+   */
+  private void avoid(float time) {
+    final var s = this.grid.settings();
+    this.neighbours.clear();
+    final float reach = this.avoidanceRange + this.radius + s.agentRadius * 2f;
+    this.grid.agents.near(this, this.feet.x, this.feet.z, reach, this.neighbours);
+    // keep those within range on the same floor
+    int n = 0;
+    for (int i = 0; i < this.neighbours.size(); i++) {
+      final var a = this.neighbours.get(i);
+      a.flatPosition(this.other);
+      final float ox = this.other.x - this.feet.x;
+      final float oz = this.other.z - this.feet.z;
+      final float gap = (float) Math.sqrt(ox * ox + oz * oz) - this.radius - a.radius;
+      if (gap < this.avoidanceRange && Math.abs(this.other.y - this.feet.y) < s.agentHeight) {
+        if (n == this.nearX.length) {
+          this.nearX = Arrays.copyOf(this.nearX, n * 2);
+          this.nearZ = Arrays.copyOf(this.nearZ, n * 2);
+        }
+        this.nearX[n] = this.other.x;
+        this.nearZ[n] = this.other.z;
+        this.neighbours.set(n++, a);
+      }
+    }
+    if (n == 0) {
+      return;
+    }
+    if (n > MAX_NEIGHBOURS) { // the nearest ones: move them to the front
+      for (int i = 0; i < MAX_NEIGHBOURS; i++) {
+        int nearest = i;
+        float best = Float.MAX_VALUE;
+        for (int j = i; j < n; j++) {
+          final float dx = this.nearX[j] - this.feet.x;
+          final float dz = this.nearZ[j] - this.feet.z;
+          final float d = dx * dx + dz * dz;
+          if (d < best) {
+            best = d;
+            nearest = j;
+          }
+        }
+        swapNeighbours(i, nearest);
+      }
+      n = MAX_NEIGHBOURS;
+    }
+    while (this.neighbours.size() > n) {
+      this.neighbours.remove(this.neighbours.size() - 1);
+    }
+    final float px = this.move.x;
+    final float pz = this.move.z;
+    final float dirX = px / this.speed;
+    final float dirZ = pz / this.speed;
+    final boolean onGrid = this.grid.isWalkable(this.feet);
+    float bestCost = Float.MAX_VALUE;
+    float bestX = 0f;
+    float bestZ = 0f;
+    for (final float speedPart : SPEEDS) {
+      for (int k = 0; k < ANGLES.length; k++) {
+        final float cos = COS[k];
+        final float sin = SIN[k];
+        final float vx = (dirX * cos - dirZ * sin) * this.speed * speedPart;
+        final float vz = (dirX * sin + dirZ * cos) * this.speed * speedPart;
+        final float ex = vx - px;
+        final float ez = vz - pz;
+        final float cost = (float) Math.sqrt(ex * ex + ez * ez) / this.speed + URGENCY / timeToCollision(vx, vz);
+        if (cost < bestCost && safe(vx * time, vz * time, onGrid)) {
+          bestCost = cost;
+          bestX = vx;
+          bestZ = vz;
+        }
+      }
+    }
+    // standing still: always safe, costs a full turn-away
+    if (bestCost > 1f + URGENCY / timeToCollision(0f, 0f)) {
+      bestX = 0f;
+      bestZ = 0f;
+    }
+    this.move.set(bestX, 0f, bestZ);
+  }
+
+  /** Seconds until this agent at velocity (vx, vz) first comes too close to a neighbour; infinite if not soon. */
+  private float timeToCollision(float vx, float vz) {
+    float first = Float.POSITIVE_INFINITY;
+    for (int i = 0; i < this.neighbours.size(); i++) {
+      final var a = this.neighbours.get(i);
+      final float dx = this.nearX[i] - this.feet.x;
+      final float dz = this.nearZ[i] - this.feet.z;
+      // relative velocity: an agent that avoids too takes half the effort (reciprocal velocity obstacles)
+      final boolean shares = a.avoidOthers && a.hasDestination;
+      final float wx = shares ? 2f * vx - this.velocity.x - a.velocity.x : vx - a.velocity.x;
+      final float wz = shares ? 2f * vz - this.velocity.z - a.velocity.z : vz - a.velocity.z;
+      final float r = this.radius + a.radius + MARGIN;
+      final float c = dx * dx + dz * dz - r * r;
+      final float b = dx * wx + dz * wz;
+      if (b <= 0f) {
+        continue; // getting no closer
+      }
+      if (c <= 0f) {
+        return 1e-4f; // already within the margin and closing in
+      }
+      final float aa = wx * wx + wz * wz;
+      final float disc = b * b - aa * c;
+      if (disc <= 0f) {
+        continue; // passes by
+      }
+      final float t = (b - (float) Math.sqrt(disc)) / aa;
+      if (t < first) {
+        first = t;
+      }
+    }
+    return first < HORIZON ? Math.max(first, 1e-4f) : Float.POSITIVE_INFINITY;
+  }
+
+  /**
+   * True if moving the feet by (dx, dz) neither brings it closer to a neighbour it would overlap nor (when it stands
+   * on the grid now) leaves the walkable cells.
+   */
+  private boolean safe(float dx, float dz, boolean onGrid) {
+    final float nx = this.feet.x + dx;
+    final float nz = this.feet.z + dz;
+    for (int i = 0; i < this.neighbours.size(); i++) {
+      final float r = this.radius + this.neighbours.get(i).radius;
+      final float ox = this.nearX[i] - nx;
+      final float oz = this.nearZ[i] - nz;
+      final float after = ox * ox + oz * oz;
+      if (after < r * r) {
+        final float bx = this.nearX[i] - this.feet.x;
+        final float bz = this.nearZ[i] - this.feet.z;
+        if (after <= bx * bx + bz * bz) {
+          return false;
+        }
+      }
+    }
+    return !onGrid || this.grid.isWalkable(this.probe.set(nx, this.feet.y, nz));
+  }
+
+  private void swapNeighbours(int i, int j) {
+    final var a = this.neighbours.get(i);
+    this.neighbours.set(i, this.neighbours.get(j));
+    this.neighbours.set(j, a);
+    final float x = this.nearX[i];
+    this.nearX[i] = this.nearX[j];
+    this.nearX[j] = x;
+    final float z = this.nearZ[i];
+    this.nearZ[i] = this.nearZ[j];
+    this.nearZ[j] = z;
+  }
+
+  /** Where this agent's feet are now (its origin less the foot offset). */
+  private void flatPosition(Vector3f dest) {
+    entity().transform().worldPosition(dest).sub(0f, Math.max(this.footOffset, 0f), 0f);
+  }
+
   private void halt() {
+    this.velocity.zero();
     final var body = entity().findOrNull(CharacterController.class);
     if (body != null) {
       body.walk(0f, 0f);

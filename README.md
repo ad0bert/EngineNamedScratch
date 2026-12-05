@@ -458,6 +458,10 @@ class PauseMenu implements GameState {
   colliders (up to four floors per cell, so bridges and storeys work), finds paths with A* (no corner cutting) and
   straightens them; regions can be baked again and cells blocked at run time. A `NavAgent` walks its entity along
   the path, through its `CharacterController` if it has one, and plans again when the goal moves or it gets stuck.
+  Agents of the same grid step around each other (`avoidOthers`, on by default): each picks the sampled velocity that
+  stays clear of its nearest neighbours longest while turning least, never comes closer to another agent than their
+  `radius`es together and never steps off the walkable cells; neighbours come from buckets, not an all-pairs loop.
+  Set `avoidOthers = false` for the old behaviour of walking the path as if alone.
 - **Loop:** fixed-timestep updates with render interpolation between the last two steps.
 - **Input:** keys, mouse, text and up to four gamepads (JInput; radial stick and trigger dead zones, connect and
   disconnect, rumble where JInput finds motors), with actions bound to keys, gamepad buttons and gamepad axes at
@@ -549,7 +553,7 @@ How it works:
 | `engine.messaging` | Thread-safe message queues (`send` is immediate, `post` is delivered on the next update) |
 | `engine.physics` | `Rigidbody`, `BoxCollider`, `SphereCollider`, `CapsuleCollider`, `CylinderCollider`, `ConvexHullCollider`, `MeshCollider`, `BallJoint`/`HingeJoint`/`DistanceJoint`, `Narrowphase`, `ShapeTests`, `ConvexTests` (GJK/EPA), `CharacterController`, `ShapeCast`, `PhysicsSystem` (+ ray, shape casts, overlaps, layers) |
 | `engine.terrain` | `Heightfield` (heights, interpolation, normals, noise, images), `Terrain` (chunk meshes, levels, colliders) |
-| `engine.navigation` | `NavGrid` (baked walkable grid, A*, path straightening, blocking), `NavAgent` (path following) |
+| `engine.navigation` | `NavGrid` (baked walkable grid, A*, path straightening, blocking), `NavAgent` (path following, local avoidance between agents) |
 | `engine.debug` | `DebugOverlay` (F3 text and frame graph) with `DebugOverlayPlugin`, `Profiler` |
 | `engine.kits.*` (kits module) | `flight`: `FlightCommand`, `FlightMotor`; `wraparound`: `Wraparound`; `toon`: `ToonShading`, `ToonPlugin` (and `shaders/kits/`) |
 | `game` (demo module) | Demo scene (`DemoGame`, `Main`) |
@@ -598,7 +602,9 @@ or `engine.audio().play(clip, position)` for one-shots. Animation: `entity.add(n
 - Navigation grids are 2.5D: walkable heights are sampled at cell centres (a cell is walkable if its centre is and
   the agent fits there), so narrow gaps smaller than a cell may close, and jumps or drops are not links in the graph.
   Baking is synchronous and costs about a millisecond per 10 cells (1.6 s for the demo's 120 x 120 cells in the CI
-  container); agents do not avoid each other.
+  container). Agent avoidance is local steering among agents only (not dynamic bodies or the player): agents can
+  still block narrow passages or a spot another agent stands on, and a dense crowd may wait or re-plan rather than
+  flow.
 - At most 8 lights per frame in a forward renderer; only the first directional light has cascaded shadows and at most
   4 point or spot lights cast shadows. Reflection probes need a sky (they replace its light), are captured once
   (or every `refreshFrames`), at most one per frame, see only opaque surfaces, and at most four apply per frame

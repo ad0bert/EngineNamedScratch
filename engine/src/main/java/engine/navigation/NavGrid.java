@@ -66,6 +66,8 @@ public class NavGrid {
   private int[] visited;
   private int search;
   private final NodeHeap open = new NodeHeap();
+  /** The agents walking on this grid, for {@link NavAgent#avoidOthers}. */
+  final AgentIndex agents = new AgentIndex();
 
   /**
    * An empty grid over the box from ({@code minX}, {@code minY}, {@code minZ}) to ({@code maxX}, {@code maxY},
