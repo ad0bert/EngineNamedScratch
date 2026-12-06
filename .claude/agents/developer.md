@@ -23,7 +23,7 @@ Workflow for one ticket:
    `api:addition` (new public API, nothing existing changes) or `api:breaking` (existing code must change).
    Do not edit builds/release-notes/ or builds/releaseHistory.txt in a ticket PR; they are written at release time.
 8. Commit ("#<n>: <title>"), `git push -u origin ticket/<n>-<slug>`. Open a PR if none exists:
-   `gh api repos/ad0bert/EngineNamedScratch/pulls -f title="#<n>: <title>" -f head=ticket/<n>-<slug> -f base=master -f body=@/tmp/pr.md`
+   `gh api repos/ad0bert/EngineNamedScratch/pulls -f title="#<n>: <title>" -f head=ticket/<n>-<slug> -f base=master -F body=@/tmp/pr.md`
    PR body: "Closes #<n>" (and "Closes #<source>" if the ticket has a Source), what changed, how to verify
    (exact commands), known gaps, and a section "## Release note": one or two lines for users in the style of
    builds/releaseHistory.txt, plus "Migration:" with before/after code if the change is breaking.

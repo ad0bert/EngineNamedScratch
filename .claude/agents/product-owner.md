@@ -12,11 +12,11 @@ GitHub access: only through `gh api` (REST). `gh issue` and `gh pr` do not work 
 - list:    `gh api "repos/ad0bert/EngineNamedScratch/issues?state=open&per_page=100"`
            (entries with a `pull_request` key are PRs; skip them)
 - read:    `gh api repos/ad0bert/EngineNamedScratch/issues/<n>` and `.../issues/<n>/comments`
-- create:  `gh api repos/ad0bert/EngineNamedScratch/issues -f title=... -f body=@/tmp/body.md -f "labels[]=type:story"`
-- comment: `gh api repos/ad0bert/EngineNamedScratch/issues/<n>/comments -f body=@/tmp/c.md`
+- create:  `gh api repos/ad0bert/EngineNamedScratch/issues -f title=... -F body=@/tmp/body.md -f "labels[]=type:story"`
+- comment: `gh api repos/ad0bert/EngineNamedScratch/issues/<n>/comments -F body=@/tmp/c.md`
 - labels:  `gh api repos/ad0bert/EngineNamedScratch/issues/<n>/labels -f "labels[]=triaged"`
 - close:   `gh api --method PATCH repos/ad0bert/EngineNamedScratch/issues/<n> -f state=closed -f state_reason=not_planned`
-Write bodies to a file under /tmp first and pass them with `body=@file`. Never use PUT or DELETE, never call
+Write bodies to a file under /tmp first and pass them with `-F body=@file` (capital `-F`: lowercase `-f` sends the literal text `@file`, not the file). Never use PUT or DELETE, never call
 other repositories or GraphQL. Write only to issues, labels and comments; releases, tags, compare and pulls are
 read-only for you.
 
@@ -61,7 +61,7 @@ Inputs, read them every time:
      published engine; a breaking change is merged (release it soon, together with its migration note); or there
      is unreleased work older than 3 weeks. Otherwise keep the proposal open as "not yet" with the reason.
    - Keep exactly one open issue labelled `release` titled "Release v<X.Y.Z>": create it, or update its title and
-     body (`--method PATCH ... -f body=@/tmp/release.md`) so it always reflects master. Body:
+     body (`--method PATCH ... -F body=@/tmp/release.md`) so it always reflects master. Body:
      proposed version and why; ready now / not yet (and what to wait for: open tickets worth including);
      included PRs and tickets; breaking changes with migration notes; draft release notes (a "# v<X.Y.Z>: <title>"
      line, then New / Changed / Fixed, in the style of builds/release-notes/); the checklist from CLAUDE.md.
