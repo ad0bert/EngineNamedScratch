@@ -202,15 +202,47 @@ class NavLeavingTest {
 
   // ---- leaving a gathered group (criteria 2, 3, 4, 10, 11) ------------------------------------------------------
 
-  /** The agent on the goal of a gathered group of 6 leaves for a point 5 m away; returns how often others made room. */
-  private int theAgentOnTheGoalLeaves(boolean controllers, double offset) {
+  /**
+   * The agent on the goal of a gathered group of 6 leaves for a point 5 m away; if the others shut it in, they must
+   * make room. Returns whether they shut it in.
+   */
+  private boolean theAgentOnTheGoalLeaves(boolean controllers, double offset) {
     final var w = new World(controllers);
     final var group = w.gathered(6, offset);
     final var leaver = group.stream().min(Comparator.comparing(a -> flatDistance(a, GOAL))).orElseThrow();
+    final boolean shutIn = shutIn(w, group, leaver);
     leaver.setDestination(new Vector3f(GOAL.x + 5f, 0f, GOAL.z));
     w.walk(leaver, 10.0);
     assertTrue(leaver.hasArrived(), "out within 10 s, controller " + controllers + ", offset " + offset);
-    return group.stream().mapToInt(a -> a.yields).sum();
+    if (shutIn) {
+      assertTrue(group.stream().mapToInt(a -> a.yields).sum() > 0, "shut in: the group made room, controller "
+          + controllers + ", offset " + offset);
+    }
+    return shutIn;
+  }
+
+  /**
+   * True if {@code leaver} cannot get 3 m away (in any of 8 directions) between the others of {@code group} held
+   * still, even coming {@link #TOLERANCE} inside the two radii of each.
+   */
+  private static boolean shutIn(World w, List<NavAgent> group, NavAgent leaver) {
+    final var detour = new Detour(w.grid);
+    final var p = leaver.entity().transform().position();
+    for (final var a : group) {
+      if (a != leaver) {
+        final var q = a.entity().transform().position();
+        detour.addBlocker(q.x, q.z, leaver.radius + a.radius - TOLERANCE);
+      }
+    }
+    final List<Vector3f> way = new ArrayList<>();
+    for (int k = 0; k < 8; k++) {
+      final var to = new Vector3f(p.x + 3f * (float) Math.cos(k * Math.PI / 4), 0f,
+          p.z + 3f * (float) Math.sin(k * Math.PI / 4));
+      if (detour.plan(new Vector3f(p.x, 0f, p.z), to, way) && detour.reached()) {
+        return false;
+      }
+    }
+    return true;
   }
 
   @Test
@@ -221,12 +253,27 @@ class NavLeavingTest {
 
   @Test
   void theAgentOnTheGoalGetsOutOfGroupsThatShutItIn() {
-    theAgentOnTheGoalLeaves(true, offset(18)); // reported shut in before #34's avoidance changes
-    // shut in now: no way out between the others, so they must make room
-    assertTrue(theAgentOnTheGoalLeaves(false, offset(19)) > 0, "the group made room");
-    assertTrue(theAgentOnTheGoalLeaves(false, offset(40)) > 0, "the group made room");
-    assertTrue(theAgentOnTheGoalLeaves(true, offset(21)) > 0, "the group made room");
-    assertTrue(theAgentOnTheGoalLeaves(true, offset(37)) > 0, "the group made room");
+    // the seeds reported shut in on the ticket, and more: where the agent is shut in, the group must make room
+    int shut = 0;
+    for (final long seed : new long[] { 18, 19, 21, 22, 35, 37, 40 }) {
+      for (final boolean controllers : new boolean[] { false, true }) {
+        shut += theAgentOnTheGoalLeaves(controllers, offset(seed)) ? 1 : 0;
+      }
+    }
+    assertTrue(shut >= 2, "some of these groups shut the agent in (" + shut + ")");
+  }
+
+  @Test
+  void aLeaverWedgedBetweenTwoMembersDoesNotBuzzOnTheSpot() {
+    // QA's repro (PR #38): the detour squeezed it between two members it could not pass, and it shook there for ever
+    final var w = new World(false);
+    final var group = w.gathered(6, 4.474606259696154);
+    final var leaver = group.stream().min(Comparator.comparing(a -> flatDistance(a, GOAL))).orElseThrow();
+    final double angle = 0.2534578926989762;
+    leaver.setDestination(new Vector3f(GOAL.x + 5f * (float) Math.cos(angle), 0f,
+        GOAL.z + 5f * (float) Math.sin(angle)));
+    w.walk(leaver, 10.0);
+    assertTrue(leaver.hasArrived(), "out within 10 s");
   }
 
   /**

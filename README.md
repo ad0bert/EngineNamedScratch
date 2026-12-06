@@ -742,8 +742,8 @@ or `engine.audio().play(clip, position)` for one-shots. Animation: `entity.add(n
   and a dense crowd may wait or re-plan rather than flow. A gathered group keeps counting as gathered when the agent
   on the goal leaves (a newcomer stops next to the group, not on the free goal). Agents only make room for one of
   their own group leaving it, not for others passing or coming in, and only two deep (one asks one more); one shut in
-  by agents that do not avoid, by agents of another group or by more than that waits until they move. A stuck agent
-  may take a second or two to find its way out.
+  by agents that do not avoid, by agents of another group or by more than that waits until they move. Getting out of
+  a gathered group can take several seconds (up to about 10 s for the agent on the goal of a group of 12).
 - At most 8 lights per frame in a forward renderer; only the first directional light has cascaded shadows and at most
   4 point or spot lights cast shadows. Reflection probes need a sky (they replace its light), are captured once
   (or every `refreshFrames`), at most one per frame, see only opaque surfaces, and at most four apply per frame

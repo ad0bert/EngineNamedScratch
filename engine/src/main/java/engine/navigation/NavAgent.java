@@ -42,14 +42,15 @@ import engine.physics.CharacterController;
  * the free spot.
  *
  * <p>
- * An agent leaving such a group (it arrived there and was given a new destination) can be shut in by the others. If it
- * has made no progress for {@link #stuckTime} seconds and no detour gets out, it asks the agents of that group that it
- * touches (or is within 0.15 m of) on its way out to make room. One that has arrived there, has no destination and
- * avoids others steps aside: as little as clears the leaver's way (at most the leaver's diameter + 0.1 m), at most at
- * its {@link #speed}, never closer to another agent than the two radii nor off the walkable cells. If it has no room it
- * can ask the agents of the group behind it in turn (one more level). It stays arrived ({@link #hasArrived()} stays
- * true, {@link #hasDestination()} false), plans no path and stays where it stepped to. A group never moves for
- * newcomers or agents passing by, and an agent without {@link #avoidOthers} never makes room.
+ * An agent leaving such a group (it arrived there and was given a new destination) can be shut in by the others. Once
+ * it has got no closer to its destination for {@link #stuckTime} seconds (and every half of that while this lasts) it
+ * plans again, with a detour that does not squeeze, and asks the agents of that group that it touches (or is within
+ * 0.15 m of) on its way out to make room. One that has arrived there, has no destination and avoids others steps aside:
+ * as little as clears the leaver's way (at most the leaver's diameter + 0.1 m), at most at its {@link #speed}, never
+ * closer to another agent than the two radii nor off the walkable cells. If it has no room it can ask the agents of the
+ * group behind it in turn (one more level). It stays arrived ({@link #hasArrived()} stays true, {@link
+ * #hasDestination()} false), plans no path and stays where it stepped to. A group never moves for newcomers or agents
+ * passing by, and an agent without {@link #avoidOthers} never makes room.
  *
  * <p>
  * Positions are those of the entity's origin; {@link #footOffset} is how far its feet are below it (for a character
@@ -95,6 +96,10 @@ public class NavAgent extends Component {
   private float bestDistance = Float.MAX_VALUE;
   /** Seconds since it last got closer to its destination than it had been (see {@link #closest}). */
   private float stalled;
+  /** Value of {@link #stalled} at which the watchdog next makes it plan again (see {@link #update}). */
+  private float watchdog;
+  /** The next detour must fit without {@link #SQUEEZE} and may ask for room whatever it finds (set by the watchdog). */
+  private boolean strict;
   private float closest = Float.MAX_VALUE;
   /** Seconds it has stood still because of others since it last got closer to a waypoint. */
   private float waited;
@@ -156,6 +161,8 @@ public class NavAgent extends Component {
     this.arrived = false;
     this.waited = 0f;
     this.stalled = 0f;
+    this.watchdog = 0f;
+    this.strict = false;
     this.closest = Float.MAX_VALUE;
     this.detour.clear();
   }
@@ -251,13 +258,23 @@ public class NavAgent extends Component {
       halt();
       return;
     }
+    // Getting unstuck, in steps: no progress to where it heads for stuckTime / 2 -> detour round standing agents (it
+    // may squeeze 3 cm); for stuckTime -> plan the path again and a detour. No closer to the destination for stuckTime
+    // (the watchdog, again every stuckTime / 2) -> plan again with a detour that does not squeeze and, when leaving a
+    // group, ask its members in the way to make room. Moving on the spot does not count as progress.
     // closer to the destination than ever since it was set?
     final float left = (float) Math.hypot(this.destination.x - this.feet.x, this.destination.z - this.feet.z);
     if (left < this.closest - 0.05f) {
       this.closest = left;
       this.stalled = 0f;
-    } else {
-      this.stalled += dt;
+      this.watchdog = this.stuckTime;
+    } else if ((this.stalled += dt) >= this.watchdog && this.avoidOthers && this.watchdog > 0f) {
+      // no closer to the destination for a while, whatever it has tried: plan again, without squeezing (a gap it
+      // could not pass) and asking its old group for room if it is leaving one
+      this.watchdog += this.stuckTime * 0.5f;
+      this.needsPath = true;
+      this.needsDetour = true;
+      this.strict = true;
     }
     // round standing agents first if stuck among them
     final var aim = this.detour.isEmpty() ? target : followDetour(target);
@@ -371,7 +388,9 @@ public class NavAgent extends Component {
     final float reach = this.radius + this.grid.agents.maxRadius() + flat(rejoin) + 2f;
     this.grid.agents.near(this, this.feet.x, this.feet.z, reach, this.neighbours);
     final float floor = this.grid.settings().agentHeight;
-    this.squeeze = skin() > 0f ? -skin() : SQUEEZE;
+    this.squeeze = skin() > 0f ? -skin() : this.strict ? 0f : SQUEEZE;
+    final boolean strictNow = this.strict;
+    this.strict = false;
     // only those standing still: the others are left to avoidance
     int n = 0;
     final float[] at = new float[this.neighbours.size() * 2];
@@ -392,7 +411,7 @@ public class NavAgent extends Component {
       return;
     }
     final boolean found = planner.plan(this.feet, rejoin, this.detour);
-    if (this.leaving && this.stalled >= this.stuckTime && !(found && planner.reached())) {
+    if (this.leaving && this.stalled >= this.stuckTime && (strictNow || !(found && planner.reached()))) {
       // shut in by the group it is leaving: plan through those of them that may make room, and ask the ones in reach
       planner.clearBlockers();
       for (int i = 0; i < n; i++) {
