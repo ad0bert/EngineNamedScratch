@@ -1,7 +1,7 @@
-# Product goal (DRAFT, Peter: please edit)
+# Product goal
 
 > The Product Owner agent plans against this file. The vision, users and non-goals are yours to set;
-> the agents may only propose changes. Drafted from README.md and the v0.10.0 release notes.
+> the agents may only propose changes.
 
 ## Vision
 EngineNamedScratch is a small, general-purpose Java game engine that a solo developer or small team can build a
