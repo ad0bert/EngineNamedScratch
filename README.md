@@ -584,7 +584,9 @@ and movement, lag compensation and security, and `docs/design/networking.md` for
   Agents of the same grid step around each other (`avoidOthers`, on by default): each picks the sampled velocity that
   stays clear of its nearest neighbours longest while turning least, never comes closer to another agent than their
   `radius`es together and never steps off the walkable cells; neighbours come from buckets, not an all-pairs loop.
-  Set `avoidOthers = false` for the old behaviour of walking the path as if alone.
+  Avoidance is per `NavGrid`: agents on different grids ignore each other. Agents sent to the same spot gather
+  round it: one that comes within `stopDistance` of an agent that already arrived there has arrived too, instead of
+  circling it. Set `avoidOthers = false` for the old behaviour of walking the path as if alone.
 - **Loop:** fixed-timestep updates with render interpolation between the last two steps.
 - **Input:** keys, mouse, text and up to four gamepads (JInput; radial stick and trigger dead zones, connect and
   disconnect, rumble where JInput finds motors), with actions bound to keys, gamepad buttons and gamepad axes at
@@ -726,8 +728,9 @@ or `engine.audio().play(clip, position)` for one-shots. Animation: `entity.add(n
   the agent fits there), so narrow gaps smaller than a cell may close, and jumps or drops are not links in the graph.
   Baking is synchronous and costs about a millisecond per 10 cells (1.6 s for the demo's 120 x 120 cells in the CI
   container). Agent avoidance is local steering among agents only (not dynamic bodies or the player): agents can
-  still block narrow passages or a spot another agent stands on, and a dense crowd may wait or re-plan rather than
-  flow.
+  still block narrow passages, a spot taken by an agent that is not gathered there (one sent elsewhere, or with no
+  destination) is still out of reach, agents meeting at a point gather in arrival order rather than in a formation,
+  and a dense crowd may wait or re-plan rather than flow.
 - At most 8 lights per frame in a forward renderer; only the first directional light has cascaded shadows and at most
   4 point or spot lights cast shadows. Reflection probes need a sky (they replace its light), are captured once
   (or every `refreshFrames`), at most one per frame, see only opaque surfaces, and at most four apply per frame

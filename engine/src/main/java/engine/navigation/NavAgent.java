@@ -25,7 +25,12 @@ import engine.physics.CharacterController;
  * {@link #radius radii} together, nor onto a cell the grid does not report as walkable. Agents that have arrived, or
  * do not avoid themselves, are still avoided by the others; a disabled agent, or one whose entity left the scene, is
  * not. Neighbours are found through buckets of the grid's agents, not by looking at every agent, and only the ten
- * nearest count.
+ * nearest count. Avoidance is per grid: agents of different grids ignore each other.
+ *
+ * <p>
+ * Agents sent to the same spot gather round it: one that comes within {@link #stopDistance} of the edge of an agent
+ * that has already arrived there (and stands nearer the spot) has arrived too, so a group meeting at a point stops
+ * instead of circling the first one forever. Without {@link #avoidOthers} it only arrives at the spot itself.
  *
  * <p>
  * Positions are those of the entity's origin; {@link #footOffset} is how far its feet are below it (for a character
@@ -36,7 +41,7 @@ public class NavAgent extends Component {
   public float speed = 3f;
   /** Distance to a waypoint (on the XZ plane) at which it heads for the next one. */
   public float waypointRadius = 0.3f;
-  /** Distance to the destination at which it stops. */
+  /** Distance to the destination at which it stops (or to the edge of an agent that arrived there before it). */
   public float stopDistance = 0.2f;
   /** Plans again this often while walking (seconds); 0 only when needed. */
   public float repathInterval;
@@ -107,7 +112,11 @@ public class NavAgent extends Component {
     return this.hasDestination;
   }
 
-  /** True once it got within {@link #stopDistance} of the destination (and until a new one is set). */
+  /**
+   * True once it got within {@link #stopDistance} of the destination, or (with {@link #avoidOthers}) within
+   * {@link #stopDistance} of the edge of an agent that arrived at the same destination before it and stands nearer to
+   * it; true until a new destination is set.
+   */
   public boolean hasArrived() {
     return this.arrived;
   }
@@ -161,7 +170,8 @@ public class NavAgent extends Component {
     }
     final var target = this.path.get(this.next);
     final float distance = flat(target);
-    if (this.next == this.path.size() - 1 && distance <= this.stopDistance) {
+    if (this.next == this.path.size() - 1
+        && (distance <= this.stopDistance || this.avoidOthers && nextToArrived(target, distance))) {
       this.hasDestination = false;
       this.arrived = true;
       this.next = this.path.size();
@@ -327,9 +337,13 @@ public class NavAgent extends Component {
 
   /** Seconds until this agent at velocity (vx, vz) first comes too close to a neighbour; infinite if not soon. */
   private float timeToCollision(float vx, float vz) {
+    final boolean finalLeg = this.next == this.path.size() - 1;
     float first = Float.POSITIVE_INFINITY;
     for (int i = 0; i < this.neighbours.size(); i++) {
       final var a = this.neighbours.get(i);
+      if (finalLeg && gatheredAtMine(a)) {
+        continue; // walk up to those gathered at the goal: next to one it has arrived (safe() keeps it off them)
+      }
       final float dx = this.nearX[i] - this.feet.x;
       final float dz = this.nearZ[i] - this.feet.z;
       // relative velocity: an agent that avoids too takes half the effort (reciprocal velocity obstacles)
@@ -391,6 +405,56 @@ public class NavAgent extends Component {
     final float z = this.nearZ[i];
     this.nearZ[i] = this.nearZ[j];
     this.nearZ[j] = z;
+  }
+
+  /**
+   * True if an agent that has arrived at (about) the same destination stands within {@link #stopDistance} of this
+   * one's edge and nearer to {@code goal} (the end of the path) than this one, which is {@code distance} from it: the
+   * spot is taken, so this one has arrived too (next to it) instead of circling it or planning again.
+   */
+  private boolean nextToArrived(Vector3f goal, float distance) {
+    this.neighbours.clear();
+    final float reach = this.radius + this.stopDistance + this.grid.settings().agentRadius * 2f;
+    this.grid.agents.near(this, this.feet.x, this.feet.z, reach, this.neighbours);
+    final float floor = this.grid.settings().agentHeight;
+    for (int i = 0; i < this.neighbours.size(); i++) {
+      final var a = this.neighbours.get(i);
+      if (!gatheredAtMine(a)) {
+        continue;
+      }
+      final float together = this.radius + a.radius;
+      a.flatPosition(this.other);
+      if (Math.abs(this.other.y - this.feet.y) >= floor) {
+        continue;
+      }
+      final float reachTo = together + this.stopDistance;
+      final float ox = this.other.x - this.feet.x;
+      final float oz = this.other.z - this.feet.z;
+      if (ox * ox + oz * oz > reachTo * reachTo) {
+        continue;
+      }
+      final float gx = this.other.x - goal.x;
+      final float gz = this.other.z - goal.z;
+      if (gx * gx + gz * gz < distance * distance) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * True if {@code a} has arrived (and stands) at about this agent's destination: within the two radii of it, on the
+   * same floor.
+   */
+  private boolean gatheredAtMine(NavAgent a) {
+    if (!a.arrived || a.hasDestination || !a.isEnabled()) {
+      return false;
+    }
+    final float together = this.radius + a.radius;
+    final float dx = a.destination.x - this.destination.x;
+    final float dz = a.destination.z - this.destination.z;
+    return dx * dx + dz * dz <= together * together
+        && Math.abs(a.destination.y - this.destination.y) < this.grid.settings().agentHeight;
   }
 
   /** Where this agent's feet are now (its origin less the foot offset). */
