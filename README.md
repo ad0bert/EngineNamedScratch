@@ -10,7 +10,7 @@ rendering, physics, sound, animation, input and UI are building blocks you combi
 |---|---|
 | `engine/` | The engine library, published as `io.github.ad0bert:engine-named-scratch` (jar, sources, javadoc). It holds only `engine.*` and its shaders. |
 | `kits/` | Optional pieces for particular kinds of games, published as `io.github.ad0bert:engine-named-scratch-kits`: flight (`engine.kits.flight`), worlds that wrap around (`engine.kits.wraparound`) and cel shading with outlines (`engine.kits.toon`). Built only on the engine's public API; the place for contributed genre code. |
-| `demo/` | The demo game (`game.*` and its assets). It shows how to use the engine and is the CI smoke test. It is not published. |
+| `demo/` | The demo game (`game.*` and its assets) and a co-op multiplayer example (`game.net`, started with `-Dgame.net=host` or `join`). It shows how to use the engine and is the CI smoke test. It is not published. |
 
 ## Run
 
@@ -20,6 +20,8 @@ Requires JDK 25 and Maven.
 mvn test                      # unit tests (no GPU needed)
 mvn -q package                # build the engine jar and demo/target/dist/demo.jar (+ dist/lib)
 java -jar demo/target/dist/demo.jar
+java -Dgame.net=host -jar demo/target/dist/demo.jar                              # the co-op example: host...
+java -Dgame.net=join -Dgame.netHost=127.0.0.1 -jar demo/target/dist/demo.jar     # ...and a player joining it
 mvn -q package -Pjpackage     # also: demo/target/jpackage, the demo with its own Java runtime
 ```
 
@@ -60,6 +62,8 @@ System properties:
 | `demo.probe=false` | demo only: the room by the field without its reflection probe |
 | `demo.assets=dir` | demo only: an asset directory whose files replace the demo's and the engine's shaders (`dir/shaders/tonemap.frag`) |
 | `demo.outline=true` | demo only: ink outlines over everything (the kits module's `ToonPlugin`) |
+| `game.net=host` or `game.net=join` | demo only: the co-op multiplayer example (`demo/src/main/java/game/net/`, see [Multiplayer quick start](#multiplayer-quick-start)) instead of the demo scene; host, or join a host |
+| `game.netHost=127.0.0.1`, `game.netPort=27015` | demo only: the host to join (default `127.0.0.1`) and the UDP port the host listens on and clients connect to (default `27015`) |
 
 The render settings can also be changed at run time through `engine.backend().settings()`.
 
@@ -255,7 +259,8 @@ class PauseMenu implements GameState {
 - **Networking** (`engine.net`, UDP, no extra libraries): the host runs a `NetServer`, players a `NetClient`; both
   are step hooks. Messages are byte arrays (build them with `BitWriter`, read with `BitReader`), sent `UNRELIABLE`
   (positions, inputs) or `RELIABLE` (in order, exactly once, split and joined when large). See
-  `docs/design/networking.md` for the design and what comes next (client-side prediction).
+  `docs/design/networking.md` for the design, and [Multiplayer quick start](#multiplayer-quick-start) for a complete
+  example that puts the pieces below together (shared entities, prediction, RPCs).
 
   ```java
   var server = new NetServer(UdpTransport.bind(27015), NetConfig.forGame(engine.config()));
@@ -368,6 +373,119 @@ class PauseMenu implements GameState {
   safely writes a properties file of player settings.
 - **Versions:** `Engine.VERSION` is the engine's version. The demo gets its own `app.version` from Maven by filtering
   `src/main/resources-filtered/application.properties`.
+
+### Multiplayer quick start
+
+The demo module has a small co-op game in `demo/src/main/java/game/net/`: players walk around an arena and ring a
+bell, and the host counts the rings. It uses every piece a typical co-op game needs and nothing else, so it is a
+good starting point to copy from. The classes, in the order to read them:
+
+| Class | What it shows |
+|---|---|
+| `NetOptions` | reading `-Dgame.net=host\|join`, `-Dgame.netHost`, `-Dgame.netPort` |
+| `CoopGame` | the `Game`: hosts or joins, the arena, a camera behind the own player, a HUD |
+| `CoopWorld` | what host and clients build alike: the scenery and the spawners |
+| `CoopHost` | the host: `ServerReplication`, spawning players, the host's own player, game rules, an RPC |
+| `CoopClient` | a client: `ClientReplication`, its command source, handling the RPC |
+| `Bell` | a `NetState` component: the shared score |
+| `NetExampleTest` (`demo/src/test/java/game/net/`) | host and client in one test over `LoopbackNetwork` |
+
+**1. Host and join.** One machine hosts, the others join. Both sides make their network object in `Game.init`, wrap
+it in a replication and add that as a step hook (not the server or client itself):
+
+```java
+// host: listens on a UDP port; NetConfig.forGame(engine) only lets the same game, version and plugins connect
+var host = new ServerReplication(engine, new NetServer(UdpTransport.bind(27015), NetConfig.forGame(engine)));
+engine.addStepHook(host);
+
+// client: connects to the host's address
+var guest = new ClientReplication(engine,
+    new NetClient(UdpTransport.open(), new InetSocketAddress(hostName, 27015), NetConfig.forGame(engine)));
+engine.addStepHook(guest);
+guest.client().connect();
+```
+
+Try it with two terminals (or two machines: use the host's address for `game.netHost` and open UDP port 27015):
+
+```bash
+java -Dgame.net=host -jar demo/target/dist/demo.jar
+java -Dgame.net=join -Dgame.netHost=127.0.0.1 -jar demo/target/dist/demo.jar
+```
+
+**2. Spawning.** The host decides what exists; clients only show it. Register the same spawners on both sides
+(`CoopWorld.registerSpawners`); a spawner builds the entity, and the replication adds it to the scene, places it and
+gives it a `NetworkIdentity` (`netId()`, `owner()`, `isMine()`, `isCopy()`). The host spawns, the clients get it:
+
+```java
+host.setListener(new NetListener() {
+  public void connected(Connection c) {                          // a player joined: give it a character it owns
+    host.spawn("player", spawnPoint, c.id());
+  }
+});
+Entity bell = host.spawn("bell", new Vector3f(0, 0.6f, 0));       // owned by the host
+```
+
+Only the root entity travels. Children (meshes, a head) are the spawner's: it adds them to the scene itself and
+removes them when the replication has removed the root (`CoopWorld.removeOrphans`). When a client leaves, the
+entities it owned are despawned everywhere.
+
+**3. Replicated state.** Positions and rotations of spawned entities are sent for you; clients show them about
+0.1 s behind the host, smoothly. Anything else a client must see goes into a component implementing `NetState`;
+only the host changes it:
+
+```java
+public final class Bell extends Component implements NetState {
+  private int rings;
+  public void writeState(BitWriter out) { out.writeVarInt(this.rings); }
+  public void readState(BitReader in) { this.rings = in.readVarInt(); }
+}
+```
+
+**4. Prediction.** A player is a `CapsuleCollider`, a `CharacterController` and a `CharacterMotor` on the root, with
+the meshes on a child set as `motor.visual` and a head as `motor.head`. The client that owns it gets a command source;
+it moves its player at once and sends its commands to the host, which moves the real one and corrects the client if
+they disagree. The host's own player is driven the same way:
+
+```java
+guest.setCommandSource(new ActionCommandSource(engine.input()).setButton(1, "ring")); // button 0 is "jump"
+Entity mine = host.spawn("player", spawnPoint(0));
+host.setLocalPlayer(mine, new ActionCommandSource(engine.input()).setButton(1, "ring"));
+```
+
+Game rules run on the host and read every player's buttons from its motor, its own and the clients' alike:
+
+```java
+for (Entity e : host.entities()) {
+  var motor = e.findOrNull(CharacterMotor.class);
+  if (motor != null && motor.pressed(StandardCommand.button(1)) && near(e, bell)) {
+    bell.get(Bell.class).ring();
+  }
+}
+```
+
+**5. RPCs.** One-off events are named calls, reliable and in order with spawns. The example's host tells every client
+who rang the bell; a client calls the host the same way (`guest.rpc(entity, name, args)`), and the host checks
+`call.isFromOwner()` before it acts on an entity:
+
+```java
+host.rpc(bell, "rang", new BitWriter().writeInt(owner));            // host -> every client
+guest.onRpc("rang", call -> show(call.args().readInt() + " rang the bell"));
+```
+
+**6. Test it without a network.** `LoopbackNetwork` connects servers and clients in memory with a clock you drive,
+so a test runs a host and clients as headless engines in one process (`NetExampleTest`):
+
+```java
+var time = new AtomicLong();
+var network = new LoopbackNetwork(time::get, 7);
+var hostGame = CoopGame.host(e -> new NetServer(network.open(27015), NetConfig.forGame(e), time::get));
+var host = new Engine(config, hostGame);
+host.startHeadless();
+// ... the same for a client with network.open(), then each step: time += step; host.runTicks(1); guest.runTicks(1);
+```
+
+Then read the **Networking** part of [Structuring a game](#structuring-a-game) for bandwidth, relevance, other input
+and movement, lag compensation and security, and `docs/design/networking.md` for how it works inside.
 
 ## Features
 
