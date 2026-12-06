@@ -26,7 +26,7 @@ mvn -q package -Pjpackage     # also: demo/target/jpackage, the demo with its ow
 ```
 
 Demo controls: mouse look, `WASD`/arrows walk, `Space` jumps, `V` switches between walking and flying (`Space`/`Shift`
-fly up/down), `F` throws a crate, `E` pushes the body
+fly up/down), `G` sends the companions wandering or back to following you, `F` throws a crate, `E` pushes the body
 under the crosshair (with sparks), `F3` toggles the on-screen debug text, `F5` saves the scene to
 `demo-scene.json`, `Esc` frees the mouse and shows a settings panel with volume sliders and a controls panel to change the keys (click outside it to look around again, `Tab` moves between
 its widgets), `P` pauses, `F11` switches to fullscreen. With a gamepad: left stick moves, right stick looks,
@@ -61,6 +61,8 @@ System properties:
 | `demo.paused=true` | demo only: start in the pause menu |
 | `demo.probe=false` | demo only: the room by the field without its reflection probe |
 | `demo.assets=dir` | demo only: an asset directory whose files replace the demo's and the engine's shaders (`dir/shaders/tonemap.frag`) |
+| `demo.companions=N` | demo only: N companions (1 to 64, default 1) that follow you and step round each other, to try navigation crowds |
+| `demo.wander=true` | demo only: the companions start wandering to random places instead of following you (`G` switches) |
 | `demo.outline=true` | demo only: ink outlines over everything (the kits module's `ToonPlugin`) |
 | `game.net=host` or `game.net=join` | demo only: the co-op multiplayer example (`demo/src/main/java/game/net/`, see [Multiplayer quick start](#multiplayer-quick-start)) instead of the demo scene; host, or join a host |
 | `game.netHost=127.0.0.1`, `game.netPort=27015` | demo only: the host to join (default `127.0.0.1`) and the UDP port the host listens on and clients connect to (default `27015`) |

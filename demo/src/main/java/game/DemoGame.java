@@ -100,7 +100,17 @@ public class DemoGame implements Game {
   private FirstPersonController controller;
   private CharacterController walker;
   private Rebinder rebinder;
-  private Entity companion;
+  /** NPCs that follow the player (or wander, `G`); `-Ddemo.companions=N` makes N of them, default 1. */
+  private final List<Entity> companions = new ArrayList<>();
+  private boolean wander = Boolean.getBoolean("demo.wander"); // -Ddemo.wander=true: start wandering
+  private final java.util.Random wanderRandom = new java.util.Random(7);
+  /** Per companion: where it was last sent while following, and seconds until it may try a blocked way again. */
+  private final java.util.Map<Entity, Vector3f> followTarget = new java.util.HashMap<>();
+  private final java.util.Map<Entity, Float> retryIn = new java.util.HashMap<>();
+  /** A companion with no way to the player tries again after this many seconds (a failed plan searches the map). */
+  private static final float RETRY_BLOCKED = 1f;
+  /** Most companions the demo makes; more than this is clamped. */
+  private static final int MAX_COMPANIONS = 64;
   private NavGrid navigation;
   /** Child of the player with the camera and the listener. */
   private Entity head;
@@ -130,6 +140,7 @@ public class DemoGame implements Game {
     engine.input().bind("pause", KeyEvent.VK_P);
     engine.input().bind("fullscreen", KeyEvent.VK_F11);
     engine.input().bind("fly", KeyEvent.VK_V);
+    engine.input().bind("wander", KeyEvent.VK_G);
     engine.input().bindGamepad("pause", Gamepad.BUTTON_START);
     engine.input().bindGamepad("spawn", Gamepad.BUTTON_RIGHT_BUMPER, Gamepad.BUTTON_X);
     engine.input().bindGamepad("poke", Gamepad.BUTTON_A);
@@ -556,18 +567,25 @@ public class DemoGame implements Game {
       saveScene(engine, Path.of(System.getProperty("demo.saveScene")));
     }
 
-    // a companion that walks after the player round obstacles (its navigation grid is baked at the first update)
-    this.companion = new Entity("companion");
-    this.companion.transform().position().set(-4f, -0.09f, 10f);
-    this.companion.add(new CapsuleCollider(0.3f, 0.6f));
-    this.companion.add(new CharacterController());
-    final var look = new Entity("companion-body");
-    look.transform().setParent(this.companion.transform());
-    look.transform().scale().set(0.6f, 1.8f, 0.6f);
-    look.add(new MeshRenderer(res.mesh(MeshFactory.sphere(0.5f, 20, 12)),
-        new Material().color(0.95f, 0.55f, 0.15f, 1f).pbr(0f, 0.5f)));
-    scene.add(this.companion);
-    scene.add(look);
+    // companions that walk after the player round obstacles (their navigation grid is baked at the first update);
+    // the first stands where the demo's single companion always stood, the others in rows of four behind it
+    final int count = Math.clamp(Integer.getInteger("demo.companions", 1), 1, MAX_COMPANIONS);
+    final var companionMesh = res.mesh(MeshFactory.sphere(0.5f, 20, 12));
+    for (int i = 0; i < count; i++) {
+      final var companion = new Entity(i == 0 ? "companion" : "companion-" + i);
+      companion.transform().position().set(-4f + (i % 4) * 1.2f, -0.09f, 10f + (i / 4) * 1.2f);
+      companion.add(new CapsuleCollider(0.3f, 0.6f));
+      companion.add(new CharacterController());
+      final var look = new Entity(companion.name() + "-body");
+      look.transform().setParent(companion.transform());
+      look.transform().scale().set(0.6f, 1.8f, 0.6f);
+      final float shade = count == 1 ? 0f : (float) i / (count - 1); // orange to teal, so they can be told apart
+      look.add(new MeshRenderer(companionMesh, new Material()
+          .color(0.95f - 0.8f * shade, 0.55f + 0.2f * shade, 0.15f + 0.6f * shade, 1f).pbr(0f, 0.5f)));
+      scene.add(companion);
+      scene.add(look);
+      this.companions.add(companion);
+    }
 
     loadSettings(engine);
     if (Boolean.getBoolean("demo.paused")) { // -Ddemo.paused=true: start in the pause menu (screenshots)
@@ -901,8 +919,14 @@ public class DemoGame implements Game {
     probe.add(new ReverbZone(ReverbPreset.ROOM, w, h, w)).fade = 0.6f;
   }
 
-  /** The companion keeps within a few metres of the player, planning its way on the navigation grid. */
-  private void followPlayer(Engine engine) {
+  /**
+   * The companions keep within a few metres of the player, planning their way on the navigation grid and stepping
+   * round each other; while wandering (`G`) each walks to random places instead. A plan that finds no way (the
+   * player on a roof, say) searches the whole grid, so a blocked companion asks again only when the player moved on
+   * or one to two times {@link #RETRY_BLOCKED} seconds passed (spread so they do not all plan in the same
+   * frame), not every frame.
+   */
+  private void followPlayer(Engine engine, float dt) {
     if (this.navigation == null) {
       final long t0 = System.nanoTime();
       final var settings = new NavGrid.Settings();
@@ -910,17 +934,58 @@ public class DemoGame implements Game {
       this.navigation = NavGrid.bake(engine.physics(), engine.scene(), settings, -30f, -2f, -30f, 30f, 8f, 30f);
       log.info("Baked a navigation grid of {} x {} cells ({} walkable) in {} ms", this.navigation.width(),
           this.navigation.depth(), this.navigation.walkableCount(), (System.nanoTime() - t0) / 1_000_000);
-      final var agent = this.companion.add(new NavAgent(this.navigation));
-      agent.speed = 3.5f;
-      agent.stopDistance = 2.5f;
+      for (final var companion : this.companions) {
+        final var at = companion.transform().position();
+        if (!this.navigation.isWalkable(at)) { // a start spot inside something: move it to the nearest free one
+          final var free = this.navigation.nearestWalkable(at, 4f);
+          if (free != null) {
+            at.set(free.x, at.y, free.z);
+          }
+        }
+        final var agent = companion.add(new NavAgent(this.navigation));
+        agent.speed = 3.5f;
+        agent.stopDistance = 2.5f;
+      }
+      if (this.companions.size() > 1) {
+        log.info("{} companions follow the player; G makes them wander", this.companions.size());
+      }
+      if (this.wander) {
+        this.companions.forEach(c -> c.get(NavAgent.class).stopDistance = 0.3f);
+      }
     }
-    final var agent = this.companion.get(NavAgent.class);
+    if (engine.input().wasActionPressed("wander")) { // G: wander about, or follow the player again
+      this.wander = !this.wander;
+      for (final var companion : this.companions) {
+        final var agent = companion.get(NavAgent.class);
+        agent.stop();
+        agent.stopDistance = this.wander ? 0.3f : 2.5f;
+        this.followTarget.remove(companion);
+      }
+    }
     final var target = this.player.transform().worldPosition(new Vector3f()).sub(0f, 0.9f, 0f);
-    final var at = this.companion.transform().position();
-    final boolean far = Math.hypot(target.x - at.x, target.z - at.z) > 3.5f;
-    if (far && (!agent.hasDestination() || agent.path().isEmpty()
-        || agent.path().get(agent.path().size() - 1).distance(target) > 1.5f)) {
-      agent.setDestination(target); // plans again only when the player moved on
+    for (final var companion : this.companions) {
+      final var agent = companion.get(NavAgent.class);
+      if (this.wander) {
+        // a spot with no way to it (an island) is dropped once, after its plan failed, for another one
+        if (!agent.hasDestination() || agent.hasArrived() || agent.isPathBlocked()) {
+          final var spot = this.navigation.nearestWalkable(new Vector3f(-25f + 50f * this.wanderRandom.nextFloat(),
+              0f, -25f + 50f * this.wanderRandom.nextFloat()), 3f);
+          if (spot != null) {
+            agent.setDestination(spot);
+          }
+        }
+        continue;
+      }
+      final var at = companion.transform().position();
+      final boolean far = Math.hypot(target.x - at.x, target.z - at.z) > 3.5f;
+      final var sent = this.followTarget.get(companion);
+      final float retry = this.retryIn.merge(companion, -dt, Float::sum);
+      if (far && (!agent.hasDestination() || sent == null || sent.distance(target) > 1.5f
+          || agent.isPathBlocked() && retry <= 0f)) {
+        agent.setDestination(target); // plans again only when the player moved on, or now and then when blocked
+        this.followTarget.put(companion, new Vector3f(target));
+        this.retryIn.put(companion, RETRY_BLOCKED * (1f + this.wanderRandom.nextFloat())); // spread over frames
+      }
     }
   }
 
@@ -942,7 +1007,7 @@ public class DemoGame implements Game {
       return;
     }
     this.turntable.transform().rotation().rotateY((float) dt * this.turntableSpeed);
-    followPlayer(engine);
+    followPlayer(engine, (float) dt);
     this.danceTime += (float) dt;
     if (this.danceTime > 3f) { // every three seconds the right tube changes its dance, blending over half a second
       this.danceTime = 0f;
