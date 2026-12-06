@@ -548,7 +548,10 @@ and movement, lag compensation and security, and `docs/design/networking.md` for
   glyphs rasterized on demand at the size they are drawn, so any character the font has works and scaled text stays
   sharp), clipping, and immediate-mode widgets (`engine.ui.Gui`): panels, labels, buttons, checkboxes, sliders,
   single- and multi-line text fields (cursor, selection, Home/End, arrows, Ctrl+A, copy/cut/paste with Ctrl+C/X/V
-  through the system clipboard or an in-memory one when headless), word-wrapped paragraphs, scroll regions, rows;
+  through the system clipboard or an in-memory one when headless), text areas that wrap long lines at word
+  boundaries (visually only: Up/Down, clicks and selection follow the wrapped lines, the area scrolls vertically;
+  `textArea(label, value, lines, false)` keeps one unwrapped, sideways-scrolling line per line break), word-wrapped
+  paragraphs, scroll regions, rows;
   Tab/Shift+Tab focus navigation with Space/Enter to press.
 - **Physics:** box, sphere, capsule and cylinder colliders, convex hulls of point clouds (quickhull with a vertex
   cap, the solid's own mass and inertia; contacts with any other shape through GJK/EPA and clipped face manifolds),
@@ -730,7 +733,8 @@ or `engine.audio().play(clip, position)` for one-shots. Animation: `entity.add(n
   particles cost a ray per particle and step. Particles are drawn after all other transparent
   surfaces, so a particle behind a glass pane is not dimmed by it. Alpha particles are sorted per emitter and the
   emitters by their centres, so two smoke clouds that overlap can sort wrongly.
-- The UI has no input method support, and text areas do not wrap (only `Gui.paragraph` does).
+- The UI has no input method support. In a wrapping text area Home and End go to the start and end of the line
+  between line breaks, not of the wrapped (visual) line.
 - Sound: positioned sounds should be mono (OpenAL does not pan stereo clips). A streaming clip that loses its voice
   starts from the beginning when it gets one again (whole clips resume where their clock is). One reverb at a time
   (the zone the listener is deepest in; zones do not blend their presets), occlusion is all or nothing per ray (no

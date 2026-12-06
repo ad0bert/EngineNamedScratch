@@ -6,6 +6,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import com.jogamp.newt.event.KeyEvent;
+
 import engine.input.InputState;
 import engine.render.UiCanvas;
 import engine.render.UiFont;
@@ -39,7 +41,9 @@ import engine.render.UiFont;
  * and areas edit like any text box: a cursor that the arrows, Home and End move (with Shift to select), mouse
  * placement and drag selection, Ctrl+A, Backspace and Delete, Ctrl+C/X/V through a {@link Clipboard} (the
  * system one unless the constructor is given another); Enter ends editing a field and starts a new line in an area.
- * {@link #paragraph} shows text wrapped at word boundaries. {@link #wantsMouse()} and {@link #wantsKeyboard()} tell the game what the interface is using.
+ * {@link #paragraph} shows text wrapped at word boundaries, and text areas wrap the same way (visually only) unless
+ * {@link #textArea(String, String, int, boolean)} turns it off. {@link #wantsMouse()} and {@link #wantsKeyboard()}
+ * tell the game what the interface is using.
  */
 public class Gui {
   /** Colours and sizes; change them freely. Colours are RGBA. */
@@ -500,15 +504,38 @@ public class Gui {
 
   /** A single-line text box (see the class comment for the keys). @return the (possibly edited) text */
   public String textField(String label, String value) {
-    return textBox(label, value, false, 1);
+    return textBox(label, value, false, 1, false);
   }
 
-  /** A multi-line text box, {@code lines} lines tall; Enter starts a new line. @return the (possibly edited) text */
+  /**
+   * A multi-line text box, {@code lines} lines tall, that wraps long lines at word boundaries (like
+   * {@link #paragraph}; a word longer than a line is broken inside). Same as {@code textArea(label, value, lines,
+   * true)}. Enter starts a new line.
+   *
+   * @return the (possibly edited) text; wrapping is visual only and adds no line breaks to it
+   */
   public String textArea(String label, String value, int lines) {
-    return textBox(label, value, true, Math.max(1, lines));
+    return textArea(label, value, lines, true);
   }
 
-  private String textBox(String label, String value, boolean multiLine, int lines) {
+  /**
+   * A multi-line text box, {@code lines} lines tall; Enter starts a new line.
+   *
+   * <p>
+   * With {@code wrap} true, lines longer than the box are wrapped at word boundaries (a word longer than a line is
+   * broken inside, as in {@link #paragraph}). The wrapping is visual only: the returned text contains only the line
+   * breaks the player typed. Up and Down move the cursor to the visual line above or below (at the nearest x),
+   * clicks, Shift+click and drag selection follow the wrapped lines, and the box scrolls vertically to keep the
+   * cursor in view (never horizontally). With {@code wrap} false, lines are not wrapped and the box scrolls
+   * horizontally to follow the cursor.
+   *
+   * @return the (possibly edited) text
+   */
+  public String textArea(String label, String value, int lines, boolean wrap) {
+    return textBox(label, value, true, Math.max(1, lines), wrap);
+  }
+
+  private String textBox(String label, String value, boolean multiLine, int lines, boolean wrap) {
     final var id = id(label);
     final float lh = lineHeight();
     place(lines * lh + 2f * this.style.padding);
@@ -524,7 +551,8 @@ public class Gui {
     final boolean editing = id.equals(this.focused);
     var text = value;
     if (editing) {
-      if (!id.equals(this.editId)) {
+      final boolean wasEditing = id.equals(this.editId);
+      if (!wasEditing) {
         this.edit = new TextEdit(value, multiLine);
         this.edit.setClipboard(this.clipboard);
         this.editId = id;
@@ -534,13 +562,20 @@ public class Gui {
       }
       final var e = this.edit;
       e.setText(value);
-      final float[] scroll = scrollFor(e, tx, ty, innerW, innerH, multiLine);
+      final var layout = layout(e.text(), wrap, innerW);
+      final float[] scroll = scrollFor(e, layout, innerW, innerH, multiLine, wrap);
       if (this.pressed && over) {
-        e.moveTo(indexAt(e.text(), this.mouseX - tx + scroll[0], this.mouseY - ty + scroll[1], multiLine), false);
+        // Shift+click extends the selection (wrapping areas only, the other boxes keep their old behaviour)
+        final boolean extend = wrap && wasEditing && this.input.isKeyDown(KeyEvent.VK_SHIFT);
+        e.moveTo(indexAt(e.text(), layout, this.mouseX - tx + scroll[0], this.mouseY - ty + scroll[1]), extend);
       } else if (id.equals(this.active) && this.mouseDown) {
-        e.moveTo(indexAt(e.text(), this.mouseX - tx + scroll[0], this.mouseY - ty + scroll[1], multiLine), true);
+        e.moveTo(indexAt(e.text(), layout, this.mouseX - tx + scroll[0], this.mouseY - ty + scroll[1]), true);
       }
-      e.apply(this.typed);
+      if (wrap) {
+        applyWrapped(e, this.typed, innerW);
+      } else {
+        e.apply(this.typed);
+      }
       text = e.text();
       if (!multiLine && this.typed.indexOf('\n') >= 0) {
         this.focused = null; // Enter ends editing a field
@@ -551,22 +586,26 @@ public class Gui {
       text(prefix, this.wx + this.style.padding, ty, this.style.dimText);
     }
     pushClip(tx, ty, innerW, innerH);
+    final var layout = layout(text, wrap, innerW);
     if (editing && this.edit != null) {
       final var e = this.edit;
-      final float[] scroll = scrollFor(e, tx, ty, innerW, innerH, multiLine);
+      final float[] scroll = scrollFor(e, layout, innerW, innerH, multiLine, wrap);
       final float ox = tx - scroll[0];
       final float oy = ty - scroll[1];
       if (e.hasSelection()) {
-        drawSelection(e, ox, oy, lh);
+        drawSelection(e, layout, ox, oy, lh);
       }
-      text(text, ox, oy, this.style.text);
+      drawLines(text, layout, wrap, ox, oy, lh);
       if ((System.nanoTime() / 500_000_000L) % 2 == 0) {
-        final float cx = ox + caretX(e.text(), e.cursor());
-        final float cy = oy + caretLine(e.text(), e.cursor()) * lh;
-        fill(cx, cy, 1.5f, lh, this.style.text);
+        float cx = caretX(e.text(), layout, e.cursor());
+        if (wrap) {
+          cx = Math.max(0f, Math.min(cx, innerW - 1.5f)); // no horizontal scrolling: keep the caret inside
+        }
+        final float cy = layout.lineOf(e.cursor()) * lh;
+        fill(ox + cx, oy + cy, 1.5f, lh, this.style.text);
       }
     } else {
-      text(text, tx, ty, this.style.text);
+      drawLines(text, layout, wrap, tx, ty, lh);
     }
     popClip();
     if (multiLine && !prefix.isEmpty() && !editing && text.isEmpty()) {
@@ -576,11 +615,109 @@ public class Gui {
     return text;
   }
 
-  /** Scroll offsets that keep the cursor in view: {x, y}. */
-  private float[] scrollFor(TextEdit e, float tx, float ty, float w, float h, boolean multiLine) {
-    final float cx = caretX(e.text(), e.cursor());
-    final float cy = caretLine(e.text(), e.cursor()) * lineHeight();
-    final float sx = Math.max(0f, cx - w + 2f);
+  /**
+   * The visual lines of a text box: line {@code i} shows {@code text[starts[i], ends[i])}. Without wrapping these are
+   * the lines between line breaks; with wrapping a line may also end before a dropped space (a break between words)
+   * or inside a word that is longer than a line (then the next line starts where it ends).
+   */
+  private static final class Layout {
+    final int[] starts;
+    final int[] ends;
+
+    Layout(int[] starts, int[] ends) {
+      this.starts = starts;
+      this.ends = ends;
+    }
+
+    int count() {
+      return this.starts.length;
+    }
+
+    /** The visual line the cursor at {@code index} is shown on. */
+    int lineOf(int index) {
+      int line = 0;
+      while (line + 1 < this.starts.length && this.starts[line + 1] <= index) {
+        line++;
+      }
+      return line;
+    }
+
+    /** The last index a click or Up/Down can put the cursor on in the line (it stays on this line). */
+    int lastIndex(String text, int line) {
+      final int end = this.ends[line];
+      if (line + 1 < this.starts.length && this.starts[line + 1] == end && end > this.starts[line]) {
+        return text.offsetByCodePoints(end, -1); // a word broken inside: its end is the next line's start
+      }
+      return end;
+    }
+  }
+
+  private Layout layout(String text, boolean wrap, float width) {
+    final List<String> lines = wrap
+        ? TextWrap.wrap(text, Math.max(1f, width), s -> this.ui.textWidth(this.style.font, s, 1f))
+        : List.of(text.split("\n", -1));
+    final int n = lines.size();
+    final int[] starts = new int[n];
+    final int[] ends = new int[n];
+    int pos = 0;
+    for (int i = 0; i < n; i++) {
+      starts[i] = pos;
+      ends[i] = Math.min(text.length(), pos + lines.get(i).length());
+      pos = ends[i];
+      // what the line break used: a line break, or the space dropped between two words; a broken word uses nothing
+      if (i + 1 < n && pos < text.length() && (text.charAt(pos) == '\n' || text.charAt(pos) == ' ')) {
+        pos++;
+      }
+    }
+    return new Layout(starts, ends);
+  }
+
+  private void drawLines(String text, Layout layout, boolean wrap, float x, float y, float lh) {
+    if (!wrap) {
+      text(text, x, y, this.style.text);
+      return;
+    }
+    for (int i = 0; i < layout.count(); i++) {
+      text(text.substring(layout.starts[i], layout.ends[i]), x, y + i * lh, this.style.text);
+    }
+  }
+
+  /**
+   * Applies keys to a wrapping area: Up and Down move to the visual line above or below at the nearest x, everything
+   * else goes to the {@link TextEdit}.
+   */
+  private void applyWrapped(TextEdit e, String keys, float width) {
+    int from = 0;
+    for (int i = 0; i < keys.length(); i++) {
+      final char c = keys.charAt(i);
+      final boolean shift = c == InputState.KEY_UP + InputState.SHIFT || c == InputState.KEY_DOWN + InputState.SHIFT;
+      final char key = shift ? (char) (c - InputState.SHIFT) : c;
+      if (key != InputState.KEY_UP && key != InputState.KEY_DOWN) {
+        continue;
+      }
+      e.apply(keys.substring(from, i));
+      from = i + 1;
+      final var text = e.text();
+      final var layout = layout(text, true, width);
+      final int target = layout.lineOf(e.cursor()) + (key == InputState.KEY_UP ? -1 : 1);
+      final int index;
+      if (target < 0) {
+        index = 0;
+      } else if (target >= layout.count()) {
+        index = text.length();
+      } else {
+        index = nearestInLine(text, layout, target, caretX(text, layout, e.cursor()));
+      }
+      e.moveTo(index, shift);
+    }
+    e.apply(keys.substring(from));
+  }
+
+  /** Scroll offsets that keep the cursor in view: {x, y}; a wrapping area never scrolls horizontally. */
+  private float[] scrollFor(TextEdit e, Layout layout, float w, float h, boolean multiLine, boolean wrap) {
+    final float cx = caretX(e.text(), layout, e.cursor());
+    final float cy = layout.lineOf(e.cursor()) * lineHeight();
+    final float sx = wrap ? 0f : Math.max(0f, cx - w + 2f);
     final float sy = multiLine ? Math.max(0f, cy + lineHeight() - h) : 0f;
     this.scrollPair[0] = sx;
     this.scrollPair[1] = sy;
@@ -589,39 +726,22 @@ public class Gui {
 
   private final float[] scrollPair = new float[2];
 
-  /** x of the cursor within its line. */
-  private float caretX(String text, int index) {
-    final int start = text.lastIndexOf('\n', index - 1) + 1;
-    return this.ui.textWidth(this.style.font, text.substring(start, index), 1f);
-  }
-
-  private static int caretLine(String text, int index) {
-    int line = 0;
-    for (int i = 0; i < index; i++) {
-      if (text.charAt(i) == '\n') {
-        line++;
-      }
-    }
-    return line;
+  /** x of the cursor within its visual line. */
+  private float caretX(String text, Layout layout, int index) {
+    final int start = layout.starts[layout.lineOf(index)];
+    return this.ui.textWidth(this.style.font, text.substring(start, Math.max(start, index)), 1f);
   }
 
   /** The index nearest to a point relative to the text's top left. */
-  private int indexAt(String text, float x, float y, boolean multiLine) {
-    int start = 0;
-    if (multiLine) {
-      int line = Math.max(0, (int) Math.floor(y / lineHeight()));
-      while (line-- > 0) {
-        final int next = text.indexOf('\n', start);
-        if (next < 0) {
-          break;
-        }
-        start = next + 1;
-      }
-    }
-    int end = text.indexOf('\n', start);
-    if (end < 0) {
-      end = text.length();
-    }
+  private int indexAt(String text, Layout layout, float x, float y) {
+    final int line = Math.max(0, Math.min(layout.count() - 1, (int) Math.floor(y / lineHeight())));
+    return nearestInLine(text, layout, line, x);
+  }
+
+  /** The index in a visual line whose x is nearest to {@code x}. */
+  private int nearestInLine(String text, Layout layout, int line, float x) {
+    final int start = layout.starts[line];
+    final int end = layout.lastIndex(text, line);
     int best = start;
     float bestDistance = Math.abs(x);
     for (int i = start; i < end;) {
@@ -635,27 +755,19 @@ public class Gui {
     return best;
   }
 
-  private void drawSelection(TextEdit e, float ox, float oy, float lh) {
+  private void drawSelection(TextEdit e, Layout layout, float ox, float oy, float lh) {
     final var text = e.text();
     final int from = e.selectionStart();
     final int to = e.selectionEnd();
-    int lineStart = text.lastIndexOf('\n', from - 1) + 1;
-    int line = caretLine(text, from);
-    while (lineStart <= to) {
-      int lineEnd = text.indexOf('\n', lineStart);
-      if (lineEnd < 0) {
-        lineEnd = text.length();
-      }
+    for (int line = layout.lineOf(from); line < layout.count() && layout.starts[line] <= to; line++) {
+      final int lineStart = layout.starts[line];
+      final int lineEnd = layout.ends[line];
       final int a = Math.max(from, lineStart);
       final int b = Math.min(to, lineEnd);
       final float x0 = this.ui.textWidth(this.style.font, text.substring(lineStart, a), 1f);
-      final float x1 = this.ui.textWidth(this.style.font, text.substring(lineStart, b), 1f) + (b < to ? 4f : 0f);
+      final float x1 = this.ui.textWidth(this.style.font, text.substring(lineStart, Math.max(a, b)), 1f)
+          + (b < to ? 4f : 0f);
       fill(ox + x0, oy + line * lh, Math.max(1f, x1 - x0), lh, this.style.selection);
-      if (lineEnd >= text.length()) {
-        break;
-      }
-      lineStart = lineEnd + 1;
-      line++;
     }
   }
 
