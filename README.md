@@ -579,8 +579,12 @@ and movement, lag compensation and security, and `docs/design/networking.md` for
   controllers and navigation walk on it.
 - **Navigation:** `NavGrid` bakes where an agent of a given radius, height, step and slope can walk from the static
   colliders (up to four floors per cell, so bridges and storeys work), finds paths with A* (no corner cutting) and
-  straightens them; regions can be baked again and cells blocked at run time. A `NavAgent` walks its entity along
-  the path, through its `CharacterController` if it has one, and plans again when the goal moves or it gets stuck.
+  straightens them; regions can be baked again and cells blocked at run time. Walkable floors are labelled into
+  connected regions (again once after a rebake or `setBlocked`), so a goal that cannot be reached (a roof without
+  stairs, an island) is answered at once instead of by a search over the whole grid, and `isReachable(from, to)`
+  asks that without planning a path, e.g. to skip such targets before `setDestination`. A `NavAgent` walks its
+  entity along the path, through its `CharacterController` if it has one, and plans again when the goal moves or it
+  gets stuck.
   Agents of the same grid step around each other (`avoidOthers`, on by default): each picks the sampled velocity that
   stays clear of its nearest neighbours longest while turning least, never comes closer to another agent than their
   `radius`es together and never steps off the walkable cells; neighbours come from buckets, not an all-pairs loop.
@@ -678,7 +682,7 @@ How it works:
 | `engine.messaging` | Thread-safe message queues (`send` is immediate, `post` is delivered on the next update) |
 | `engine.physics` | `Rigidbody`, `BoxCollider`, `SphereCollider`, `CapsuleCollider`, `CylinderCollider`, `ConvexHullCollider`, `MeshCollider`, `BallJoint`/`HingeJoint`/`DistanceJoint`, `Narrowphase`, `ShapeTests`, `ConvexTests` (GJK/EPA), `CharacterController`, `ShapeCast`, `PhysicsSystem` (+ ray, shape casts, overlaps, layers) |
 | `engine.terrain` | `Heightfield` (heights, interpolation, normals, noise, images), `Terrain` (chunk meshes, levels, colliders) |
-| `engine.navigation` | `NavGrid` (baked walkable grid, A*, path straightening, blocking), `NavAgent` (path following, local avoidance between agents) |
+| `engine.navigation` | `NavGrid` (baked walkable grid, A*, path straightening, blocking, connected regions and `isReachable`), `NavAgent` (path following, local avoidance between agents) |
 | `engine.debug` | `DebugOverlay` (F3 text and frame graph) with `DebugOverlayPlugin`, `Profiler` |
 | `engine.kits.*` (kits module) | `flight`: `FlightCommand`, `FlightMotor`; `wraparound`: `Wraparound`; `toon`: `ToonShading`, `ToonPlugin` (and `shaders/kits/`) |
 | `game` (demo module) | Demo scene (`DemoGame`, `Main`) |
