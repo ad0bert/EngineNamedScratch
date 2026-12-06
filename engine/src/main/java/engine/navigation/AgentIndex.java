@@ -15,6 +15,8 @@ final class AgentIndex {
   static final float BUCKET = 2f;
 
   private final Map<Long, List<NavAgent>> buckets = new HashMap<>();
+  /** The largest {@link NavAgent#radius} of an agent put in so far (never shrinks), for the reach of queries. */
+  private float maxRadius;
   /** Counts rounds of agent updates: it goes up when an agent is updated a second time in the current round. */
   private int round;
 
@@ -24,6 +26,9 @@ final class AgentIndex {
       this.round++;
     }
     agent.indexRound = this.round;
+    if (agent.radius > this.maxRadius) {
+      this.maxRadius = agent.radius;
+    }
     final long key = key(cell(x), cell(z));
     if (agent.indexed && agent.indexKey == key) {
       return;
@@ -34,6 +39,11 @@ final class AgentIndex {
     this.buckets.computeIfAbsent(key, k -> new ArrayList<>()).add(agent);
     agent.indexKey = key;
     agent.indexed = true;
+  }
+
+  /** The largest radius of the agents put in so far. */
+  float maxRadius() {
+    return this.maxRadius;
   }
 
   /**

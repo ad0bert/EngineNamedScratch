@@ -74,6 +74,8 @@ public class NavAgent extends Component {
   private float sinceRepath;
   private float sinceProgress;
   private float bestDistance = Float.MAX_VALUE;
+  /** Seconds it has stood still because of others since it last got closer to a waypoint. */
+  private float waited;
   private final Vector3f feet = new Vector3f();
   private final Vector3f move = new Vector3f();
   /** Its velocity on the XZ plane chosen at the last update (zero when standing). */
@@ -84,6 +86,11 @@ public class NavAgent extends Component {
   private float[] nearX = new float[8];
   private float[] nearZ = new float[8];
   private final Vector3f probe = new Vector3f();
+  /** Way round standing agents, planned when stuck among them; empty when not detouring. */
+  private final List<Vector3f> detour = new ArrayList<>();
+  private int detourNext;
+  private boolean needsDetour;
+  private Detour detourPlanner;
   // bookkeeping of the grid's AgentIndex
   int indexRound = Integer.MIN_VALUE;
   long indexKey;
@@ -99,12 +106,15 @@ public class NavAgent extends Component {
     this.hasDestination = true;
     this.needsPath = true;
     this.arrived = false;
+    this.waited = 0f;
+    this.detour.clear();
   }
 
   /** Stops where it is and forgets the destination. */
   public void stop() {
     this.hasDestination = false;
     this.path.clear();
+    this.detour.clear();
     halt();
   }
 
@@ -159,6 +169,10 @@ public class NavAgent extends Component {
     if (this.needsPath || this.repathInterval > 0f && this.sinceRepath >= this.repathInterval) {
       plan();
     }
+    if (this.needsDetour) {
+      this.needsDetour = false;
+      planDetour();
+    }
     if (this.path.isEmpty()) {
       halt();
       return;
@@ -178,14 +192,21 @@ public class NavAgent extends Component {
       halt();
       return;
     }
-    if (distance < this.bestDistance - 0.05f) {
-      this.bestDistance = distance;
+    // round standing agents first if stuck among them
+    final var aim = this.detour.isEmpty() ? target : followDetour(target);
+    final float aimDistance = aim == target ? distance : flat(aim);
+    if (aimDistance < this.bestDistance - 0.05f) {
+      if (this.bestDistance != Float.MAX_VALUE) {
+        this.waited = 0f;
+      }
+      this.bestDistance = aimDistance;
       this.sinceProgress = 0f;
     } else if ((this.sinceProgress += dt) > this.stuckTime) {
       this.needsPath = true; // pushed off the path or blocked: plan from here
+      this.needsDetour = this.avoidOthers; // and round the agents standing in the way, if any
       this.sinceProgress = 0f;
     }
-    this.move.set(target.x - this.feet.x, 0f, target.z - this.feet.z);
+    this.move.set(aim.x - this.feet.x, 0f, aim.z - this.feet.z);
     final float len = this.move.length();
     if (len < 1e-5f) {
       halt();
@@ -200,6 +221,7 @@ public class NavAgent extends Component {
     }
     this.velocity.set(this.move);
     if (this.move.x == 0f && this.move.z == 0f) {
+      this.waited += dt;
       if (walking) {
         body.walk(this.move);
       }
@@ -229,6 +251,95 @@ public class NavAgent extends Component {
     this.sinceProgress = 0f;
   }
 
+  // ---- detours round standing agents ------------------------------------------------------------------------------
+
+  /**
+   * How far (in metres) a detour may lead inside the two radii of a standing agent: a little, so that the lattice the
+   * detour is searched on finds gaps that are just wide enough.
+   */
+  private static final float SQUEEZE = 0.03f;
+  /** How far along the path (in metres) a detour rejoins it. */
+  private static final float DETOUR_REJOIN = 3f;
+  /** Distance to a detour point at which it heads for the next one, in metres. */
+  private static final float DETOUR_REACH = 0.05f;
+
+  /**
+   * Plans {@link #detour}: a way round the agents standing near it (see {@link Detour}) to a point
+   * {@link #DETOUR_REJOIN} along the path. Leaves it empty if nobody stands near or there is no better way.
+   */
+  private void planDetour() {
+    this.detour.clear();
+    if (this.path.isEmpty() || this.next >= this.path.size()) {
+      return;
+    }
+    // the rejoin point
+    final var rejoin = new Vector3f(this.feet);
+    float left = DETOUR_REJOIN;
+    int k = this.next;
+    while (true) {
+      final var p = this.path.get(k);
+      final float d = rejoin.distance(p);
+      if (d >= left) {
+        rejoin.lerp(p, left / d);
+        break;
+      }
+      left -= d;
+      rejoin.set(p);
+      if (++k == this.path.size()) {
+        break;
+      }
+    }
+    if (this.detourPlanner == null) {
+      this.detourPlanner = new Detour(this.grid);
+    }
+    final var planner = this.detourPlanner;
+    planner.clearBlockers();
+    this.neighbours.clear();
+    final float reach = this.radius + this.grid.agents.maxRadius() + flat(rejoin) + 2f;
+    this.grid.agents.near(this, this.feet.x, this.feet.z, reach, this.neighbours);
+    final float floor = this.grid.settings().agentHeight;
+    for (int i = 0; i < this.neighbours.size(); i++) {
+      final var a = this.neighbours.get(i);
+      if (!a.isEnabled() || a.velocity.x != 0f || a.velocity.z != 0f) {
+        continue; // only those standing still: the others are left to avoidance
+      }
+      a.flatPosition(this.other);
+      if (Math.abs(this.other.y - this.feet.y) < floor) {
+        planner.addBlocker(this.other.x, this.other.z, this.radius + a.radius - SQUEEZE);
+      }
+    }
+    if (planner.blockerCount() == 0 || !planner.plan(this.feet, rejoin, this.detour)) {
+      this.detour.clear();
+      return;
+    }
+    this.detourNext = 0;
+    this.bestDistance = Float.MAX_VALUE;
+  }
+
+  /**
+   * The point of {@link #detour} to head for now, skipping ahead to the farthest one in clear sight; {@code target}
+   * (and the detour is over) once that is in clear sight or the detour's end is reached.
+   */
+  private Vector3f followDetour(Vector3f target) {
+    final var planner = this.detourPlanner;
+    for (int j = this.detour.size() - 1; j > this.detourNext; j--) {
+      if (planner.clear(this.feet, this.detour.get(j), 0f)) {
+        this.detourNext = j;
+        this.bestDistance = Float.MAX_VALUE;
+        break;
+      }
+    }
+    while (this.detourNext < this.detour.size() && flat(this.detour.get(this.detourNext)) <= DETOUR_REACH) {
+      this.detourNext++;
+      this.bestDistance = Float.MAX_VALUE;
+    }
+    if (this.detourNext == this.detour.size()) {
+      this.detour.clear();
+      return target;
+    }
+    return this.detour.get(this.detourNext);
+  }
+
   // ---- avoidance ------------------------------------------------------------------------------------------------
 
   /** Directions tried, in degrees from the way to the waypoint; the same side first on every agent. */
@@ -250,6 +361,8 @@ public class NavAgent extends Component {
   private static final float URGENCY = 0.5f;
   /** Only this many of the nearest neighbours are steered around (the crowd beyond them is hidden by them). */
   private static final int MAX_NEIGHBOURS = 10;
+  /** Cost added to standing still per second it has stood or made no progress (see {@link #avoid}). */
+  private static final float PATIENCE = 4f;
   /** Room kept between agents beyond their radii when looking ahead, in metres. */
   private static final float MARGIN = 0.1f;
 
@@ -260,7 +373,7 @@ public class NavAgent extends Component {
   private void avoid(float time) {
     final var s = this.grid.settings();
     this.neighbours.clear();
-    final float reach = this.avoidanceRange + this.radius + s.agentRadius * 2f;
+    final float reach = this.avoidanceRange + this.radius + Math.max(s.agentRadius * 2f, this.grid.agents.maxRadius());
     this.grid.agents.near(this, this.feet.x, this.feet.z, reach, this.neighbours);
     // keep those within range on the same floor
     int n = 0;
@@ -327,8 +440,9 @@ public class NavAgent extends Component {
         }
       }
     }
-    // standing still: always safe, costs a full turn-away
-    if (bestCost > 1f + URGENCY / timeToCollision(0f, 0f)) {
+    // standing still: always safe, costs a full turn-away, and more the longer it has waited (waiting does not help
+    // against agents that stand still themselves)
+    if (bestCost > 1f + URGENCY / timeToCollision(0f, 0f) + PATIENCE * this.waited) {
       bestX = 0f;
       bestZ = 0f;
     }
@@ -350,8 +464,13 @@ public class NavAgent extends Component {
       final boolean shares = a.avoidOthers && a.hasDestination;
       final float wx = shares ? 2f * vx - this.velocity.x - a.velocity.x : vx - a.velocity.x;
       final float wz = shares ? 2f * vz - this.velocity.z - a.velocity.z : vz - a.velocity.z;
-      final float r = this.radius + a.radius + MARGIN;
-      final float c = dx * dx + dz * dz - r * r;
+      final float d2 = dx * dx + dz * dz;
+      final float touch = this.radius + a.radius - squeeze(a);
+      final float margin = squeeze(a) > 0f ? 0f : MARGIN;
+      float c = d2 - (touch + margin) * (touch + margin);
+      if (c <= 0f) {
+        c = d2 - touch * touch; // already within the margin (e.g. gathered next to it): only touching counts
+      }
       final float b = dx * wx + dz * wz;
       if (b <= 0f) {
         continue; // getting no closer
@@ -380,7 +499,8 @@ public class NavAgent extends Component {
     final float nx = this.feet.x + dx;
     final float nz = this.feet.z + dz;
     for (int i = 0; i < this.neighbours.size(); i++) {
-      final float r = this.radius + this.neighbours.get(i).radius;
+      final var a = this.neighbours.get(i);
+      final float r = this.radius + a.radius - squeeze(a);
       final float ox = this.nearX[i] - nx;
       final float oz = this.nearZ[i] - nz;
       final float after = ox * ox + oz * oz;
@@ -393,6 +513,14 @@ public class NavAgent extends Component {
       }
     }
     return !onGrid || this.grid.isWalkable(this.probe.set(nx, this.feet.y, nz));
+  }
+
+  /**
+   * How far it may come inside the two radii of {@code a}: {@link #SQUEEZE} while it follows a detour and {@code a}
+   * stands still (to fit through a gap the detour found), else 0.
+   */
+  private float squeeze(NavAgent a) {
+    return !this.detour.isEmpty() && a.velocity.x == 0f && a.velocity.z == 0f ? SQUEEZE : 0f;
   }
 
   private void swapNeighbours(int i, int j) {
@@ -414,7 +542,8 @@ public class NavAgent extends Component {
    */
   private boolean nextToArrived(Vector3f goal, float distance) {
     this.neighbours.clear();
-    final float reach = this.radius + this.stopDistance + this.grid.settings().agentRadius * 2f;
+    final float reach = this.radius + this.stopDistance
+        + Math.max(this.grid.settings().agentRadius * 2f, this.grid.agents.maxRadius());
     this.grid.agents.near(this, this.feet.x, this.feet.z, reach, this.neighbours);
     final float floor = this.grid.settings().agentHeight;
     for (int i = 0; i < this.neighbours.size(); i++) {
