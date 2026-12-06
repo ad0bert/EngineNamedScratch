@@ -104,6 +104,11 @@ public class DemoGame implements Game {
   private final List<Entity> companions = new ArrayList<>();
   private boolean wander = Boolean.getBoolean("demo.wander"); // -Ddemo.wander=true: start wandering
   private final java.util.Random wanderRandom = new java.util.Random(7);
+  /** Per companion: where it was last sent while following, and seconds until it may try a blocked way again. */
+  private final java.util.Map<Entity, Vector3f> followTarget = new java.util.HashMap<>();
+  private final java.util.Map<Entity, Float> retryIn = new java.util.HashMap<>();
+  /** A companion with no way to the player tries again after this many seconds (a failed plan searches the map). */
+  private static final float RETRY_BLOCKED = 1f;
   /** Most companions the demo makes; more than this is clamped. */
   private static final int MAX_COMPANIONS = 64;
   private NavGrid navigation;
@@ -916,9 +921,12 @@ public class DemoGame implements Game {
 
   /**
    * The companions keep within a few metres of the player, planning their way on the navigation grid and stepping
-   * round each other; while wandering (`G`) each walks to random places instead.
+   * round each other; while wandering (`G`) each walks to random places instead. A plan that finds no way (the
+   * player on a roof, say) searches the whole grid, so a blocked companion asks again only when the player moved on
+   * or one to two times {@link #RETRY_BLOCKED} seconds passed (spread so they do not all plan in the same
+   * frame), not every frame.
    */
-  private void followPlayer(Engine engine) {
+  private void followPlayer(Engine engine, float dt) {
     if (this.navigation == null) {
       final long t0 = System.nanoTime();
       final var settings = new NavGrid.Settings();
@@ -951,13 +959,15 @@ public class DemoGame implements Game {
         final var agent = companion.get(NavAgent.class);
         agent.stop();
         agent.stopDistance = this.wander ? 0.3f : 2.5f;
+        this.followTarget.remove(companion);
       }
     }
     final var target = this.player.transform().worldPosition(new Vector3f()).sub(0f, 0.9f, 0f);
     for (final var companion : this.companions) {
       final var agent = companion.get(NavAgent.class);
       if (this.wander) {
-        if (!agent.hasDestination() || agent.hasArrived() || agent.path().isEmpty()) {
+        // a spot with no way to it (an island) is dropped once, after its plan failed, for another one
+        if (!agent.hasDestination() || agent.hasArrived() || agent.isPathBlocked()) {
           final var spot = this.navigation.nearestWalkable(new Vector3f(-25f + 50f * this.wanderRandom.nextFloat(),
               0f, -25f + 50f * this.wanderRandom.nextFloat()), 3f);
           if (spot != null) {
@@ -968,9 +978,13 @@ public class DemoGame implements Game {
       }
       final var at = companion.transform().position();
       final boolean far = Math.hypot(target.x - at.x, target.z - at.z) > 3.5f;
-      if (far && (!agent.hasDestination() || agent.path().isEmpty()
-          || agent.path().get(agent.path().size() - 1).distance(target) > 1.5f)) {
-        agent.setDestination(target); // plans again only when the player moved on
+      final var sent = this.followTarget.get(companion);
+      final float retry = this.retryIn.merge(companion, -dt, Float::sum);
+      if (far && (!agent.hasDestination() || sent == null || sent.distance(target) > 1.5f
+          || agent.isPathBlocked() && retry <= 0f)) {
+        agent.setDestination(target); // plans again only when the player moved on, or now and then when blocked
+        this.followTarget.put(companion, new Vector3f(target));
+        this.retryIn.put(companion, RETRY_BLOCKED * (1f + this.wanderRandom.nextFloat())); // spread over frames
       }
     }
   }
@@ -993,7 +1007,7 @@ public class DemoGame implements Game {
       return;
     }
     this.turntable.transform().rotation().rotateY((float) dt * this.turntableSpeed);
-    followPlayer(engine);
+    followPlayer(engine, (float) dt);
     this.danceTime += (float) dt;
     if (this.danceTime > 3f) { // every three seconds the right tube changes its dance, blending over half a second
       this.danceTime = 0f;
