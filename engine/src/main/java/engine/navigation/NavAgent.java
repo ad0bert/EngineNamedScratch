@@ -93,7 +93,10 @@ public class NavAgent extends Component {
     this.grid = grid;
   }
 
-  /** Walks to {@code target} (planned at the next update). */
+  /**
+   * Walks to {@code target} (planned at the next update). A target with an infinite or NaN coordinate, or far outside
+   * the grid, is unreachable: the agent stands still and {@link #isPathBlocked()} is true.
+   */
   public void setDestination(Vector3f target) {
     this.destination.set(target);
     this.hasDestination = true;
