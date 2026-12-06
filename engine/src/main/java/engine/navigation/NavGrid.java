@@ -22,6 +22,11 @@ import engine.physics.Rigidbody;
  * their floors differ by at most the step height. {@link #findPath} runs A* over the cells and straightens the result.
  *
  * <p>
+ * Walkable floors that are connected this way form regions, labelled in one pass over the grid when first needed after
+ * a change ({@link #rebake}, {@link #setBlocked}). A goal in another region than the start is known to be unreachable
+ * at once: {@link #findPath} returns empty without searching, and {@link #isReachable} answers without A*.
+ *
+ * <p>
  * Only static colliders count by default (no rigidbody, or a kinematic one, and no character), so crates and the
  * agents themselves do not punch holes into the grid. Regions can be baked again when the level changes ({@link #rebake}), and cells blocked or freed by game
  * code ({@link #setBlocked}), for doors and the like.
@@ -66,6 +71,14 @@ public class NavGrid {
   private int[] visited;
   private int search;
   private final NodeHeap open = new NodeHeap();
+  /** Nodes A* closed in the last search (0 if the last {@link #findPath} did not search); for tests. */
+  int lastExpanded;
+
+  // connected regions: a label per node (-1 where not walkable), worked out again when dirty
+  private int[] region;
+  private boolean regionsDirty = true;
+  /** How often the regions were labelled; for tests. */
+  int relabelCount;
   /** The agents walking on this grid, for {@link NavAgent#avoidOthers}. */
   final AgentIndex agents = new AgentIndex();
 
@@ -127,6 +140,7 @@ public class NavGrid {
    */
   public void rebake(PhysicsSystem physics, Scene scene, float x0, float z0, float x1, float z1) {
     physics.syncQueries(scene);
+    this.regionsDirty = true;
     final var s = this.settings;
     final float cos = (float) Math.cos(Math.toRadians(s.maxSlopeDegrees)) - 1e-4f;
     final Predicate<Collider> solid = c -> !c.trigger && (s.layerMask & c.layerBit()) != 0 && s.include.test(c);
@@ -179,58 +193,100 @@ public class NavGrid {
     }
   }
 
-  /** Blocks or frees the floor nearest to {@code position} (a door, a fire); returns false if there is none. */
+  /**
+   * Blocks or frees the floor nearest to {@code position} in its cell (a door, a fire); returns false if there is
+   * none. A position with an infinite or NaN coordinate, or outside the grid, has none: false, nothing changes.
+   */
   public boolean setBlocked(Vector3f position, boolean value) {
-    final int node = nearestNode(position, 0);
+    final int node = nearestNode(position, 0, !value); // freeing: the blocked floors count too
     if (node < 0) {
       return false;
     }
-    this.blocked[node] = value;
+    if (this.blocked[node] != value) {
+      this.blocked[node] = value;
+      this.regionsDirty = true;
+    }
     return true;
   }
 
-  /** Blocks or frees every floor in the XZ rectangle. */
+  /**
+   * Blocks or frees every floor in the XZ rectangle. An infinite bound reaches the edge of the grid on its side; a NaN
+   * bound changes nothing.
+   */
   public void setBlocked(float x0, float z0, float x1, float z1, boolean value) {
+    if (Float.isNaN(x0) || Float.isNaN(z0) || Float.isNaN(x1) || Float.isNaN(z1)) {
+      return;
+    }
     for (int cz = Math.max(0, cellZ(z0)); cz <= Math.min(this.depth - 1, cellZ(z1)); cz++) {
       for (int cx = Math.max(0, cellX(x0)); cx <= Math.min(this.width - 1, cellX(x1)); cx++) {
         final int base = (cz * this.width + cx) * MAX_FLOORS;
         for (int f = 0; f < MAX_FLOORS; f++) {
-          this.blocked[base + f] = value && !Float.isNaN(this.heights[base + f]);
+          final boolean b = value && !Float.isNaN(this.heights[base + f]);
+          if (this.blocked[base + f] != b) {
+            this.blocked[base + f] = b;
+            this.regionsDirty = true;
+          }
         }
       }
     }
   }
 
-  /** True if an agent can stand at {@code position} (on a floor of its cell within the step height below or above). */
+  /**
+   * True if an agent can stand at {@code position} (on a floor of its cell within the step height below or above);
+   * false for a position with an infinite or NaN coordinate.
+   */
   public boolean isWalkable(Vector3f position) {
-    return nodeAt(cellX(position.x), cellZ(position.z), position.y, this.settings.stepHeight) >= 0;
+    return nodeAt(position, this.settings.stepHeight) >= 0;
   }
 
-  /** Height of the floor under {@code position} within a step of its height, or NaN if there is none. */
+  /**
+   * Height of the floor under {@code position} within a step of its height, or NaN if there is none (also for a
+   * position with an infinite or NaN coordinate).
+   */
   public float floorHeight(Vector3f position) {
-    final int node = nodeAt(cellX(position.x), cellZ(position.z), position.y, this.settings.stepHeight);
+    final int node = nodeAt(position, this.settings.stepHeight);
     return node < 0 ? Float.NaN : this.heights[node];
   }
 
   /**
    * The walkable point nearest to {@code position} within {@code searchRadius} metres (on the XZ plane), or null.
+   * A radius larger than the grid searches the whole grid (an infinite one too); a NaN radius only looks at
+   * {@code position}'s own cell. Null for a position with an infinite or NaN coordinate.
    */
   public Vector3f nearestWalkable(Vector3f position, float searchRadius) {
-    final int node = nearestNode(position, (int) Math.ceil(searchRadius / this.settings.cellSize));
+    final float rings = (float) Math.ceil(searchRadius / this.settings.cellSize); // NaN casts to 0: the own cell
+    final int node = nearestNode(position, (int) Math.min(rings, Math.max(this.width, this.depth)));
     return node < 0 ? null : point(node, new Vector3f());
+  }
+
+  /**
+   * True if an agent could walk from {@code from} to {@code to}: both are moved to the nearest walkable cell within two
+   * cells (as in {@link #findPath}) and lie in the same connected region of walkable floors. Cheap: it never runs A*;
+   * after {@link #rebake} or {@link #setBlocked} the regions are labelled again once (linear in the grid size), on the
+   * first query that needs them. Use it to skip goals that cannot be reached, such as a target on a roof without
+   * stairs, before handing them to a {@link NavAgent}. False if either point has no walkable floor near it, which
+   * includes a point with an infinite or NaN coordinate and one far outside the grid.
+   */
+  public boolean isReachable(Vector3f from, Vector3f to) {
+    final int start = nearestNode(from, 2);
+    final int goal = nearestNode(to, 2);
+    return start >= 0 && goal >= 0 && sameRegion(start, goal);
   }
 
   /**
    * A path from {@code from} to {@code to} as points on the floors (the first is where {@code from} stands, the last
    * where {@code to} does), straightened so it turns only where it must; empty if there is none. Both ends are moved
-   * to the nearest walkable cell within two cells.
+   * to the nearest walkable cell within two cells. If they are in different regions (see {@link #isReachable}), it
+   * returns empty at once, without a search. Also empty at once if either point has an infinite or NaN coordinate
+   * or lies far outside the grid.
    */
   public List<Vector3f> findPath(Vector3f from, Vector3f to) {
     final List<Vector3f> out = new ArrayList<>();
+    this.lastExpanded = 0;
     final int start = nearestNode(from, 2);
     final int goal = nearestNode(to, 2);
-    if (start < 0 || goal < 0) {
-      return out;
+    if (start < 0 || goal < 0 || !sameRegion(start, goal)) {
+      return out; // no floor there, or no way between them: known without searching
     }
     final int[] nodes = search(start, goal);
     if (nodes == null) {
@@ -274,6 +330,15 @@ public class NavGrid {
         this.minZ + (cell / this.width + 0.5f) * cs);
   }
 
+  private static boolean finite(Vector3f p) {
+    return Float.isFinite(p.x) && Float.isFinite(p.y) && Float.isFinite(p.z);
+  }
+
+  /** The floor of {@code p}'s cell closest to its height within {@code tolerance}, or -1 (also if p is not finite). */
+  private int nodeAt(Vector3f p, float tolerance) {
+    return finite(p) ? nodeAt(cellX(p.x), cellZ(p.z), p.y, tolerance) : -1;
+  }
+
   /** The floor of cell (cx, cz) closest to {@code y} within {@code tolerance}, or -1. */
   private int nodeAt(int cx, int cz, float y, float tolerance) {
     if (cx < 0 || cz < 0 || cx >= this.width || cz >= this.depth) {
@@ -299,21 +364,42 @@ public class NavGrid {
    * on the XZ plane, preferring floors at or below {@code p}'s height.
    */
   private int nearestNode(Vector3f p, int rings) {
-    final int cx = cellX(p.x);
-    final int cz = cellZ(p.z);
+    return nearestNode(p, rings, false);
+  }
+
+  /**
+   * As {@link #nearestNode(Vector3f, int)}; {@code withBlocked} also considers blocked floors. Returns -1 for a
+   * non-finite {@code p}; only the cells of each ring that lie inside the grid are visited, and the search ends once
+   * a ring lies wholly outside it, so a far-away {@code p} or a huge {@code rings} costs at most one pass over the grid.
+   */
+  private int nearestNode(Vector3f p, int rings, boolean withBlocked) {
+    if (!finite(p)) {
+      return -1;
+    }
+    // long: a far-away p saturates its cell index at the int range, and ring arithmetic must not overflow
+    final long cx = cellX(p.x);
+    final long cz = cellZ(p.z);
     final float cs = this.settings.cellSize;
+    final long maxRing = Math.max(Math.max(cx, this.width - 1L - cx), Math.max(cz, this.depth - 1L - cz));
+    final long last = Math.min(rings, maxRing); // beyond it a ring has no cell inside the grid
     int best = -1;
     float bestCost = Float.MAX_VALUE;
-    for (int ring = 0; ring <= rings && best < 0; ring++) {
-      for (int z = cz - ring; z <= cz + ring; z++) {
-        for (int x = cx - ring; x <= cx + ring; x++) {
-          if (Math.max(Math.abs(x - cx), Math.abs(z - cz)) != ring || x < 0 || z < 0 || x >= this.width
-              || z >= this.depth) {
+    for (long ring = 0; ring <= last && best < 0; ring++) {
+      final long z0 = Math.max(0L, cz - ring);
+      final long z1 = Math.min(this.depth - 1L, cz + ring);
+      for (long z = z0; z <= z1; z++) {
+        final boolean edgeRow = z == cz - ring || z == cz + ring;
+        // a row on the ring's top or bottom edge is walked whole (clipped to the grid), the others only at both ends
+        final long x0 = edgeRow ? Math.max(0L, cx - ring) : cx - ring;
+        final long x1 = edgeRow ? Math.min(this.width - 1L, cx + ring) : cx + ring;
+        final long step = edgeRow ? 1L : 2L * ring;
+        for (long x = x0; x <= x1; x += step) {
+          if (x < 0L || x >= this.width) {
             continue;
           }
-          final int base = (z * this.width + x) * MAX_FLOORS;
+          final int base = ((int) z * this.width + (int) x) * MAX_FLOORS;
           for (int f = 0; f < MAX_FLOORS; f++) {
-            if (!walkable(base + f)) {
+            if (Float.isNaN(this.heights[base + f]) || !withBlocked && this.blocked[base + f]) {
               continue;
             }
             final float dy = p.y - this.heights[base + f];
@@ -341,6 +427,61 @@ public class NavGrid {
 
   private static final int[] DX = { 1, -1, 0, 0, 1, 1, -1, -1 };
   private static final int[] DZ = { 0, 0, 1, -1, 1, -1, 1, -1 };
+
+  // ---- connected regions ------------------------------------------------------------------------------------------
+
+  private boolean sameRegion(int a, int b) {
+    if (this.regionsDirty) {
+      labelRegions();
+    }
+    return this.region[a] >= 0 && this.region[a] == this.region[b];
+  }
+
+  /**
+   * Labels every walkable node with its region: the nodes linked by the moves A* may make (the same neighbour rule,
+   * no cutting corners), taken in both directions, so a node A* can reach is always in the start's region.
+   */
+  private void labelRegions() {
+    final int n = this.heights.length;
+    if (this.region == null) {
+      this.region = new int[n];
+    }
+    final int[] root = this.region; // union-find parents first, labels after
+    for (int i = 0; i < n; i++) {
+      root[i] = walkable(i) ? i : -1;
+    }
+    for (int node = 0; node < n; node++) {
+      if (root[node] < 0) {
+        continue;
+      }
+      for (int d = 0; d < 8; d++) {
+        final int next = neighbour(node, DX[d], DZ[d]);
+        if (next < 0 || d >= 4 && (neighbour(node, DX[d], 0) < 0 || neighbour(node, 0, DZ[d]) < 0)) {
+          continue;
+        }
+        final int ra = find(root, node);
+        final int rb = find(root, next);
+        if (ra != rb) {
+          root[Math.max(ra, rb)] = Math.min(ra, rb);
+        }
+      }
+    }
+    for (int i = 0; i < n; i++) {
+      if (root[i] >= 0) {
+        root[i] = find(root, i);
+      }
+    }
+    this.regionsDirty = false;
+    this.relabelCount++;
+  }
+
+  private static int find(int[] root, int i) {
+    while (root[i] != i) {
+      root[i] = root[root[i]];
+      i = root[i];
+    }
+    return i;
+  }
 
   /** A* from start to goal; the nodes of the path in order, or null. */
   private int[] search(int start, int goal) {
@@ -380,6 +521,7 @@ public class NavGrid {
         continue; // closed already (a stale heap entry)
       }
       this.visited[node] = -this.search;
+      this.lastExpanded++;
       point(node, p);
       for (int d = 0; d < 8; d++) {
         final int next = neighbour(node, DX[d], DZ[d]);
