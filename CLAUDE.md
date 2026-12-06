@@ -23,6 +23,7 @@ Roles live in `.claude/agents/`: `product-owner`, `developer`, `qa-tester`.
 - Product goal: `docs/product/PRODUCT_GOAL.md` (owned by Peter). Ticket body: `docs/product/TICKET_TEMPLATE.md`.
 - **The backlog is GitHub issues** of ad0bert/EngineNamedScratch. Nothing about tickets is kept in files.
 - GitHub access only with `gh api` (REST). `gh issue` / `gh pr` use GraphQL, which cloud sessions block.
+  Pass text from a file with `-F body=@file`; `-f body=@file` posts the literal string `@file`.
   Never PUT or DELETE, never another repository.
 
 ### Labels
