@@ -12,6 +12,10 @@ import org.joml.Vector3f;
  * is free if the grid is walkable there and it is at least the two radii away from every standing agent. The result is
  * straightened like {@link NavGrid#findPath}. If the rejoin point cannot be reached, the way leads as near to it as
  * possible.
+ *
+ * <p>
+ * Agents that may make room (see {@link NavAgent}) are added as soft blockers: the search may cross them, at a
+ * higher cost, and {@link #crossing} tells where the way goes through one so it can be asked to step aside.
  */
 final class Detour {
   /** Side of a lattice cell in metres at most (smaller if the grid's cells are). */
@@ -21,10 +25,21 @@ final class Detour {
   /** Largest window side in lattice cells; longer detours are cut to the part near the agent. */
   private static final int MAX_SIDE = 96;
   private static final float SQRT2 = (float) Math.sqrt(2.0);
+  /** Cost of a lattice step inside a soft blocker, as a multiple of a free one. */
+  private static final float SOFT_COST = 6f;
+  /**
+   * Room the way keeps from blockers beyond their reach where it can, in metres: a step closer costs
+   * {@link #CLOSE_COST} times more, and the way is straightened only along lines that keep it (else it stays on the
+   * lattice), so that it does not graze agents where there is room.
+   */
+  static final float PREFER = 0.06f;
+  private static final float CLOSE_COST = 3f;
+  /** Floats per blocker: x, z, reach, tag (negative: hard), crossed by the last way (1) or not (0). */
+  private static final int STRIDE = 5;
 
   private final NavGrid grid;
-  /** Standing agents to keep clear of: x, z and the distance to keep from the centre (both radii), per agent. */
-  private float[] blockers = new float[12];
+  /** Standing agents to keep clear of: x, z, the distance to keep from the centre (both radii) and a tag, per agent. */
+  private float[] blockers = new float[STRIDE * 8];
   private int blockerCount;
   private final Vector3f probe = new Vector3f();
 
@@ -40,6 +55,12 @@ final class Detour {
   private int[] heap = new int[0];
   private float[] heapKey = new float[0];
   private int heapSize;
+  /** Lattice cells of the last way found, from the start (before straightening). */
+  private int[] cells = new int[0];
+  private int cellCount;
+  private boolean reached;
+  /** Points written by the last {@link #way}. */
+  int wayCount;
 
   Detour(NavGrid grid) {
     this.grid = grid;
@@ -51,28 +72,84 @@ final class Detour {
 
   /** Adds a standing agent at (x, z) whose centre must stay {@code reach} away. */
   void addBlocker(float x, float z, float reach) {
-    if (this.blockerCount * 3 == this.blockers.length) {
-      this.blockers = Arrays.copyOf(this.blockers, this.blockers.length * 2);
-    }
-    final int i = this.blockerCount++ * 3;
-    this.blockers[i] = x;
-    this.blockers[i + 1] = z;
-    this.blockers[i + 2] = reach;
-  }
-
-  int blockerCount() {
-    return this.blockerCount;
+    addBlocker(x, z, reach, -1);
   }
 
   /**
-   * True if walking straight from {@code a} to {@code b} keeps the reach of every blocker it is not already inside
-   * (allowing {@code slack} metres), and, when {@code a} is walkable, stays on walkable cells.
+   * Adds a standing agent at (x, z) whose centre should stay {@code reach} away; with {@code tag} 0 or more it is soft
+   * (the way may cross it at a cost; see {@link #crossing}).
+   */
+  void addBlocker(float x, float z, float reach, int tag) {
+    if ((this.blockerCount + 1) * STRIDE > this.blockers.length) {
+      this.blockers = Arrays.copyOf(this.blockers, this.blockers.length * 2);
+    }
+    final int i = this.blockerCount++ * STRIDE;
+    this.blockers[i] = x;
+    this.blockers[i + 1] = z;
+    this.blockers[i + 2] = reach;
+    this.blockers[i + 3] = tag;
+    this.blockers[i + 4] = 0f;
+  }
+
+  /** True if the last {@link #plan} reached its end point (not only the point nearest to it). */
+  boolean reached() {
+    return this.reached;
+  }
+
+  /** True if the last way crosses the soft blocker with {@code tag}. */
+  boolean crosses(int tag) {
+    for (int b = 0; b < this.blockerCount * STRIDE; b += STRIDE) {
+      if ((int) this.blockers[b + 3] == tag) {
+        return this.blockers[b + 4] != 0f;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * The lattice points of the last way, from the start to {@code beyond} metres past the last soft blocker it
+   * crosses (or to its end), as x, z pairs into {@code out} (grown if needed); returns the new array, with the number
+   * of points in {@link #wayCount}.
+   */
+  float[] way(float beyond, float[] out) {
+    int last = 0;
+    final var at = new Vector3f();
+    for (int i = 0; i < this.cellCount; i++) {
+      point(this.cells[i], at);
+      for (int b = 0; b < this.blockerCount * STRIDE; b += STRIDE) {
+        if (this.blockers[b + 4] != 0f) {
+          final float dx = at.x - this.blockers[b];
+          final float dz = at.z - this.blockers[b + 1];
+          if (dx * dx + dz * dz < this.blockers[b + 2] * this.blockers[b + 2]) {
+            last = i;
+          }
+        }
+      }
+    }
+    final int end = Math.min(this.cellCount, last + 1 + (int) Math.ceil(beyond / this.step));
+    final float[] xz = out.length >= end * 2 ? out : new float[end * 2];
+    for (int i = 0; i < end; i++) {
+      point(this.cells[i], at);
+      xz[2 * i] = at.x;
+      xz[2 * i + 1] = at.z;
+    }
+    this.wayCount = end;
+    return xz;
+  }
+
+  /**
+   * True if walking straight from {@code a} to {@code b} keeps the reach (less {@code slack} metres) of every blocker
+   * that the last way does not cross and that {@code a} is not already inside, and, when {@code a} is walkable, stays on
+   * walkable cells.
    */
   boolean clear(Vector3f a, Vector3f b, float slack) {
     final float dx = b.x - a.x;
     final float dz = b.z - a.z;
     final float len2 = dx * dx + dz * dz;
-    for (int i = 0; i < this.blockerCount * 3; i += 3) {
+    for (int i = 0; i < this.blockerCount * STRIDE; i += STRIDE) {
+      if (this.blockers[i + 4] != 0f) {
+        continue; // soft and crossed by the way found: it makes room
+      }
       final float bx = this.blockers[i];
       final float bz = this.blockers[i + 1];
       final float reach = this.blockers[i + 2] - slack;
@@ -118,6 +195,11 @@ final class Detour {
    */
   boolean plan(Vector3f from, Vector3f to, List<Vector3f> out) {
     out.clear();
+    this.reached = false;
+    for (int b = 0; b < this.blockerCount * STRIDE; b += STRIDE) {
+      this.blockers[b + 4] = 0f;
+    }
+    this.cellCount = 0;
     this.step = Math.min(STEP, this.grid.settings().cellSize * 0.5f);
     float minX = Math.min(from.x, to.x) - BORDER;
     float minZ = Math.min(from.z, to.z) - BORDER;
@@ -184,12 +266,13 @@ final class Detour {
           if (this.closed[nb]) {
             continue;
           }
-          final float c = this.cost[cur] + (dx != 0 && dz != 0 ? SQRT2 : 1f) * this.step;
+          final float px = this.x0 + (nx + 0.5f) * this.step;
+          final float pz = this.z0 + (nz + 0.5f) * this.step;
+          final float c = this.cost[cur] + (dx != 0 && dz != 0 ? SQRT2 : 1f) * this.step
+              * (soft(px, pz) ? SOFT_COST : close(px, pz) ? CLOSE_COST : 1f);
           if (c >= this.cost[nb]) {
             continue;
           }
-          final float px = this.x0 + (nx + 0.5f) * this.step;
-          final float pz = this.z0 + (nz + 0.5f) * this.step;
           if (blocked(px, pz)) {
             continue;
           }
@@ -207,21 +290,42 @@ final class Detour {
     if (best == start) {
       return false;
     }
+    this.reached = best == goal;
     // the lattice cells from the start to the best one, then straightened
     int count = 0;
     for (int c = best; c >= 0; c = this.parent[c]) {
       count++;
     }
-    final int[] cells = new int[count];
+    if (this.cells.length < count) {
+      this.cells = new int[Math.max(count, this.cells.length * 2)];
+    }
+    final int[] cells = this.cells;
+    this.cellCount = count;
     for (int c = best, i = count - 1; c >= 0; c = this.parent[c], i--) {
       cells[i] = c;
+    }
+    final var cell = new Vector3f();
+    for (int b = 0; b < this.blockerCount * STRIDE; b += STRIDE) {
+      if (this.blockers[b + 3] < 0f) {
+        continue;
+      }
+      final float reach = this.blockers[b + 2];
+      for (int i = 0; i < count; i++) {
+        point(cells[i], cell);
+        final float dx = cell.x - this.blockers[b];
+        final float dz = cell.z - this.blockers[b + 1];
+        if (dx * dx + dz * dz < reach * reach) {
+          this.blockers[b + 4] = 1f;
+          break;
+        }
+      }
     }
     final var at = new Vector3f(from);
     final var candidate = new Vector3f();
     int i = 0;
     while (i < count - 1) {
       int j = count - 1;
-      while (j > i + 1 && !clear(at, point(cells[j], candidate), 0f)) {
+      while (j > i + 1 && !clear(at, point(cells[j], candidate), -PREFER)) {
         j--;
       }
       out.add(point(cells[j], new Vector3f()));
@@ -235,7 +339,34 @@ final class Detour {
   }
 
   private boolean blocked(float x, float z) {
-    for (int i = 0; i < this.blockerCount * 3; i += 3) {
+    return inside(x, z, false);
+  }
+
+  private boolean soft(float x, float z) {
+    return inside(x, z, true);
+  }
+
+  /** True if (x, z) is within {@link #PREFER} beyond the reach of a hard blocker. */
+  private boolean close(float x, float z) {
+    for (int i = 0; i < this.blockerCount * STRIDE; i += STRIDE) {
+      if (this.blockers[i + 3] < 0f) {
+        final float dx = this.blockers[i] - x;
+        final float dz = this.blockers[i + 1] - z;
+        final float reach = this.blockers[i + 2] + PREFER;
+        if (dx * dx + dz * dz < reach * reach) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /** True if (x, z) is within the reach of a soft (or, with {@code soft} false, a hard) blocker. */
+  private boolean inside(float x, float z, boolean soft) {
+    for (int i = 0; i < this.blockerCount * STRIDE; i += STRIDE) {
+      if (this.blockers[i + 3] >= 0f != soft) {
+        continue;
+      }
       final float dx = this.blockers[i] - x;
       final float dz = this.blockers[i + 1] - z;
       final float reach = this.blockers[i + 2];

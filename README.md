@@ -592,7 +592,10 @@ and movement, lag compensation and security, and `docs/design/networking.md` for
   `radius`es together and never steps off the walkable cells; neighbours come from buckets, not an all-pairs loop.
   Avoidance is per `NavGrid`: agents on different grids ignore each other. Agents sent to the same spot gather
   round it: one that comes within `stopDistance` of an agent that already arrived there has arrived too, instead of
-  circling it. Set `avoidOthers = false` for the old behaviour of walking the path as if alone.
+  circling it. An agent stuck among agents that stand still plans a short detour round them on a fine lattice, and
+  one leaving a group it gathered with that is shut in asks the agents of that group in its way to step aside (a
+  little, staying arrived); newcomers never make a group move. Set `avoidOthers = false` for the old behaviour of
+  walking the path as if alone.
 - **Loop:** fixed-timestep updates with render interpolation between the last two steps.
 - **Input:** keys, mouse, text and up to four gamepads (JInput; radial stick and trigger dead zones, connect and
   disconnect, rumble where JInput finds motors), with actions bound to keys, gamepad buttons and gamepad axes at
@@ -736,7 +739,11 @@ or `engine.audio().play(clip, position)` for one-shots. Animation: `entity.add(n
   container). Agent avoidance is local steering among agents only (not dynamic bodies or the player): agents can
   still block narrow passages, a spot taken by an agent that is not gathered there (one sent elsewhere, or with no
   destination) is still out of reach, agents meeting at a point gather in arrival order rather than in a formation,
-  and a dense crowd may wait or re-plan rather than flow.
+  and a dense crowd may wait or re-plan rather than flow. A gathered group keeps counting as gathered when the agent
+  on the goal leaves (a newcomer stops next to the group, not on the free goal). Agents only make room for one of
+  their own group leaving it, not for others passing or coming in, and only two deep (one asks one more); one shut in
+  by agents that do not avoid, by agents of another group or by more than that waits until they move. A stuck agent
+  may take a second or two to find its way out.
 - At most 8 lights per frame in a forward renderer; only the first directional light has cascaded shadows and at most
   4 point or spot lights cast shadows. Reflection probes need a sky (they replace its light), are captured once
   (or every `refreshFrames`), at most one per frame, see only opaque surfaces, and at most four apply per frame

@@ -25,12 +25,31 @@ import engine.physics.CharacterController;
  * {@link #radius radii} together, nor onto a cell the grid does not report as walkable. Agents that have arrived, or
  * do not avoid themselves, are still avoided by the others; a disabled agent, or one whose entity left the scene, is
  * not. Neighbours are found through buckets of the grid's agents, not by looking at every agent, and only the ten
- * nearest count. Avoidance is per grid: agents of different grids ignore each other.
+ * nearest count. Avoidance is per grid: agents of different grids ignore each other. Agents of any {@link #radius}
+ * are found (the search reaches as far as the largest radius on the grid).
+ *
+ * <p>
+ * Standing still costs it more the longer it waits, so it turns away from agents that stand still themselves instead
+ * of waiting for them. If it still makes no progress among standing agents it plans a short detour round them on a
+ * lattice finer than the grid's cells (it may then pass a standing agent up to 3 cm inside the two radii; with a
+ * character controller it keeps its capsule's skin from theirs instead).
  *
  * <p>
  * Agents sent to the same spot gather round it: one that comes within {@link #stopDistance} of the edge of an agent
  * that has already arrived there (and stands nearer the spot) has arrived too, so a group meeting at a point stops
- * instead of circling the first one forever. Without {@link #avoidOthers} it only arrives at the spot itself.
+ * instead of circling the first one forever. Without {@link #avoidOthers} it only arrives at the spot itself. The
+ * group keeps counting as gathered when the agent on the spot leaves: a newcomer then stops next to the group, not on
+ * the free spot.
+ *
+ * <p>
+ * An agent leaving such a group (it arrived there and was given a new destination) can be shut in by the others. If it
+ * has made no progress for {@link #stuckTime} seconds and no detour gets out, it asks the agents of that group that it
+ * touches (or is within 0.15 m of) on its way out to make room. One that has arrived there, has no destination and
+ * avoids others steps aside: as little as clears the leaver's way (at most the leaver's diameter + 0.1 m), at most at
+ * its {@link #speed}, never closer to another agent than the two radii nor off the walkable cells. If it has no room it
+ * can ask the agents of the group behind it in turn (one more level). It stays arrived ({@link #hasArrived()} stays
+ * true, {@link #hasDestination()} false), plans no path and stays where it stepped to. A group never moves for
+ * newcomers or agents passing by, and an agent without {@link #avoidOthers} never makes room.
  *
  * <p>
  * Positions are those of the entity's origin; {@link #footOffset} is how far its feet are below it (for a character
@@ -74,6 +93,9 @@ public class NavAgent extends Component {
   private float sinceRepath;
   private float sinceProgress;
   private float bestDistance = Float.MAX_VALUE;
+  /** Seconds since it last got closer to its destination than it had been (see {@link #closest}). */
+  private float stalled;
+  private float closest = Float.MAX_VALUE;
   /** Seconds it has stood still because of others since it last got closer to a waypoint. */
   private float waited;
   private final Vector3f feet = new Vector3f();
@@ -91,6 +113,24 @@ public class NavAgent extends Component {
   private int detourNext;
   private boolean needsDetour;
   private Detour detourPlanner;
+  /** Where it arrived last, while it walks away from there (it may then ask the group it left to make room). */
+  private final Vector3f leftFrom = new Vector3f();
+  private boolean leaving;
+  /**
+   * How far the current detour leads inside the two radii of standing agents: {@link #SQUEEZE}, or less than nothing
+   * for a character controller (its capsule keeps a skin from the others' capsules).
+   */
+  private float squeeze;
+  /** Where it steps aside to while it makes room for a walker (see {@link #makeRoom}). */
+  private final Vector3f yieldTo = new Vector3f();
+  private boolean yielding;
+  private float yieldTime;
+  /** Seconds during which it is not asked to make room again, after it found no room to step to. */
+  private float noRoomFor;
+  /** Number of paths planned, for tests. */
+  int plans;
+  /** Number of times it started making room (see {@link #makeRoom}), for tests. */
+  int yields;
   // bookkeeping of the grid's AgentIndex
   int indexRound = Integer.MIN_VALUE;
   long indexKey;
@@ -105,11 +145,18 @@ public class NavAgent extends Component {
    * the grid, is unreachable: the agent stands still and {@link #isPathBlocked()} is true.
    */
   public void setDestination(Vector3f target) {
+    if (this.arrived) {
+      this.leftFrom.set(this.destination);
+      this.leaving = true;
+    }
+    this.yielding = false;
     this.destination.set(target);
     this.hasDestination = true;
     this.needsPath = true;
     this.arrived = false;
     this.waited = 0f;
+    this.stalled = 0f;
+    this.closest = Float.MAX_VALUE;
     this.detour.clear();
   }
 
@@ -118,6 +165,7 @@ public class NavAgent extends Component {
     this.hasDestination = false;
     this.path.clear();
     this.detour.clear();
+    this.yielding = false;
     halt();
   }
 
@@ -165,6 +213,13 @@ public class NavAgent extends Component {
     t.worldPosition(this.feet).sub(0f, this.footOffset, 0f);
     this.grid.agents.track(this, this.feet.x, this.feet.z);
     if (!this.hasDestination) {
+      if (this.yielding) {
+        stepAside(dt, body);
+        return;
+      }
+      if (this.noRoomFor > 0f) {
+        this.noRoomFor -= dt;
+      }
       this.velocity.zero();
       return;
     }
@@ -191,9 +246,18 @@ public class NavAgent extends Component {
         && (distance <= this.stopDistance || this.avoidOthers && nextToArrived(target, distance))) {
       this.hasDestination = false;
       this.arrived = true;
+      this.leaving = false;
       this.next = this.path.size();
       halt();
       return;
+    }
+    // closer to the destination than ever since it was set?
+    final float left = (float) Math.hypot(this.destination.x - this.feet.x, this.destination.z - this.feet.z);
+    if (left < this.closest - 0.05f) {
+      this.closest = left;
+      this.stalled = 0f;
+    } else {
+      this.stalled += dt;
     }
     // round standing agents first if stuck among them
     final var aim = this.detour.isEmpty() ? target : followDetour(target);
@@ -204,10 +268,15 @@ public class NavAgent extends Component {
       }
       this.bestDistance = aimDistance;
       this.sinceProgress = 0f;
-    } else if ((this.sinceProgress += dt) > this.stuckTime) {
-      this.needsPath = true; // pushed off the path or blocked: plan from here
-      this.needsDetour = this.avoidOthers; // and round the agents standing in the way, if any
-      this.sinceProgress = 0f;
+    } else {
+      final float before = this.sinceProgress;
+      if ((this.sinceProgress += dt) > this.stuckTime) {
+        this.needsPath = true; // pushed off the path or blocked: plan from here
+        this.needsDetour = this.avoidOthers; // and round the agents standing in the way, if any
+        this.sinceProgress = 0f;
+      } else if (this.avoidOthers && before <= this.stuckTime * 0.5f && this.sinceProgress > this.stuckTime * 0.5f) {
+        this.needsDetour = true; // look for a way round standing agents early
+      }
     }
     this.move.set(aim.x - this.feet.x, 0f, aim.z - this.feet.z);
     final float len = this.move.length();
@@ -245,6 +314,7 @@ public class NavAgent extends Component {
   }
 
   private void plan() {
+    this.plans++;
     this.needsPath = false;
     this.sinceRepath = 0f;
     this.path.clear();
@@ -301,22 +371,289 @@ public class NavAgent extends Component {
     final float reach = this.radius + this.grid.agents.maxRadius() + flat(rejoin) + 2f;
     this.grid.agents.near(this, this.feet.x, this.feet.z, reach, this.neighbours);
     final float floor = this.grid.settings().agentHeight;
+    this.squeeze = skin() > 0f ? -skin() : SQUEEZE;
+    // only those standing still: the others are left to avoidance
+    int n = 0;
+    final float[] at = new float[this.neighbours.size() * 2];
     for (int i = 0; i < this.neighbours.size(); i++) {
       final var a = this.neighbours.get(i);
       if (!a.isEnabled() || a.velocity.x != 0f || a.velocity.z != 0f) {
-        continue; // only those standing still: the others are left to avoidance
+        continue;
       }
       a.flatPosition(this.other);
       if (Math.abs(this.other.y - this.feet.y) < floor) {
-        planner.addBlocker(this.other.x, this.other.z, this.radius + a.radius - SQUEEZE);
+        at[2 * n] = this.other.x;
+        at[2 * n + 1] = this.other.z;
+        this.neighbours.set(n++, a);
+        planner.addBlocker(this.other.x, this.other.z, this.radius + a.radius - this.squeeze);
       }
     }
-    if (planner.blockerCount() == 0 || !planner.plan(this.feet, rejoin, this.detour)) {
-      this.detour.clear();
+    if (n == 0) {
       return;
+    }
+    final boolean found = planner.plan(this.feet, rejoin, this.detour);
+    if (this.leaving && this.stalled >= this.stuckTime && !(found && planner.reached())) {
+      // shut in by the group it is leaving: plan through those of them that may make room, and ask the ones in reach
+      planner.clearBlockers();
+      for (int i = 0; i < n; i++) {
+        final var a = this.neighbours.get(i);
+        planner.addBlocker(at[2 * i], at[2 * i + 1], this.radius + a.radius - this.squeeze, mayMakeRoom(a) ? i : -1);
+      }
+      if (planner.plan(this.feet, rejoin, this.detour)) {
+        final float[] way = planner.way(WAY_BEYOND, new float[0]);
+        final int points = planner.wayCount;
+        for (int i = 0; i < n; i++) {
+          final var a = this.neighbours.get(i);
+          final float gap = (float) Math.hypot(at[2 * i] - this.feet.x, at[2 * i + 1] - this.feet.z) - this.radius
+              - a.radius;
+          if (gap < MARGIN + ASK_REACH && planner.crosses(i)) {
+            a.makeRoom(this, way, points, 0);
+          }
+        }
+      }
+    } else if (!found) {
+      this.detour.clear();
     }
     this.detourNext = 0;
     this.bestDistance = Float.MAX_VALUE;
+  }
+
+  // ---- making room ------------------------------------------------------------------------------------------------
+
+  /** A stuck walker asks the agents of its old group this close (gap beyond the margin, in metres) to make room. */
+  private static final float ASK_REACH = 0.05f;
+  /** How far past the agents it goes through the way a walker asks to be cleared reaches, in metres. */
+  private static final float WAY_BEYOND = 1f;
+  /**
+   * Room kept beyond the two radii (and a character controller's skin) from the walker's way when stepping aside, in
+   * metres: enough for the walker's next detour, which keeps some room where it can, to pass.
+   */
+  private static final float ROOM = 0.1f;
+  /** Directions tried when stepping aside. */
+  private static final int ROOM_DIRECTIONS = 16;
+  /** How many agents deep making room may pass on (one asks another to make room for its own step aside). */
+  private static final int ROOM_CHAIN = 2;
+  /** Distances tried when stepping aside, in metres apart. */
+  private static final float ROOM_STEP = 0.05f;
+
+  /**
+   * True if {@code a} may make room for this agent, which walks away from where it arrived ({@link #leftFrom}): it has
+   * arrived and stands there too, avoids others and has not just failed to find room.
+   */
+  private boolean mayMakeRoom(NavAgent a) {
+    if (!a.arrived || a.hasDestination || !a.avoidOthers || !a.isEnabled() || a.yielding || a.noRoomFor > 0f) {
+      return false;
+    }
+    final float together = this.radius + a.radius;
+    final float dx = a.destination.x - this.leftFrom.x;
+    final float dz = a.destination.z - this.leftFrom.z;
+    return dx * dx + dz * dz <= together * together
+        && Math.abs(a.destination.y - this.leftFrom.y) < this.grid.settings().agentHeight;
+  }
+
+  /**
+   * Asked by {@code walker} (the agent leaving, or another agent making room for it), whose way (x, z pairs,
+   * {@code points} of them) goes through this agent: picks the nearest spot, at most the walker's diameter + 0.1 m
+   * away, that is clear of that way, of every other agent and on walkable cells, and steps there (see
+   * {@link #stepAside}). If there is none, but there would be if some agents of its own group made room in turn (at
+   * most {@link #ROOM_CHAIN} deep), it asks them and steps there once they have. Otherwise it does not move and is not
+   * asked again for a while. Returns true if it makes room.
+   */
+  private boolean makeRoom(NavAgent walker, float[] way, int points, int depth) {
+    final float need = walker.radius + this.radius + walker.skin() + ROOM;
+    final float most = 2f * walker.radius + 0.1f;
+    this.neighbours.clear();
+    this.grid.agents.near(this, this.feet.x, this.feet.z, most + this.radius + this.grid.agents.maxRadius(),
+        this.neighbours);
+    final float floor = this.grid.settings().agentHeight;
+    final int count = this.neighbours.size();
+    final NavAgent[] others = new NavAgent[count];
+    final float[] ox = new float[count];
+    final float[] oz = new float[count];
+    final float[] or = new float[count];
+    final boolean[] movable = new boolean[count];
+    int n = 0;
+    for (int i = 0; i < count; i++) {
+      final var a = this.neighbours.get(i);
+      if (!a.isEnabled()) {
+        continue;
+      }
+      a.flatPosition(this.other);
+      if (Math.abs(this.other.y - this.feet.y) < floor) {
+        others[n] = a;
+        ox[n] = this.other.x;
+        oz[n] = this.other.z;
+        or[n] = a.radius;
+        movable[n++] = depth < ROOM_CHAIN && a != walker && inMyGroup(a);
+      }
+    }
+    final boolean onGrid = this.grid.isWalkable(this.feet);
+    // first a spot it can step to now; else one that agents of its group can clear
+    for (int pass = 0; pass < 2; pass++) {
+      for (float d = ROOM_STEP; d <= most + 1e-4f; d += ROOM_STEP) {
+        for (int k = 0; k < ROOM_DIRECTIONS; k++) {
+          final double angle = Math.PI * 2.0 * k / ROOM_DIRECTIONS;
+          final float cx = this.feet.x + d * (float) Math.cos(angle);
+          final float cz = this.feet.z + d * (float) Math.sin(angle);
+          if (wayDistance(cx, cz, way, points) < need || !roomFor(cx, cz, ox, oz, or, pass == 0 ? null : movable, n)
+              || onGrid && !walkableLine(cx, cz)) {
+            continue;
+          }
+          if (pass == 1 && !clearedBy(cx, cz, others, ox, oz, or, movable, n, depth)) {
+            continue;
+          }
+          this.yieldTo.set(cx, this.feet.y, cz);
+          this.yielding = true;
+          this.yieldTime = 0f;
+          this.yields++;
+          return true;
+        }
+      }
+    }
+    this.noRoomFor = 3f;
+    return false;
+  }
+
+  /**
+   * Asks the movable agents in the way of a step from here to (cx, cz) to make room for it; true if all of them do
+   * (those that already did stay where they go; the step waits for them).
+   */
+  private boolean clearedBy(float cx, float cz, NavAgent[] others, float[] ox, float[] oz, float[] or,
+      boolean[] movable, int n, int depth) {
+    final float[] step = { this.feet.x, this.feet.z, cx, cz };
+    for (int i = 0; i < n; i++) {
+      if (movable[i] && segmentDistance(ox[i], oz[i], this.feet.x, this.feet.z, cx, cz) < this.radius + or[i]
+          && !others[i].yielding && !others[i].makeRoom(this, step, 2, depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** True if {@code a} has arrived where this agent did and may make room (see {@link #mayMakeRoom}). */
+  private boolean inMyGroup(NavAgent a) {
+    if (!a.arrived || a.hasDestination || !a.avoidOthers || a.yielding || a.noRoomFor > 0f) {
+      return false;
+    }
+    final float together = this.radius + a.radius;
+    final float dx = a.destination.x - this.destination.x;
+    final float dz = a.destination.z - this.destination.z;
+    return dx * dx + dz * dz <= together * together
+        && Math.abs(a.destination.y - this.destination.y) < this.grid.settings().agentHeight;
+  }
+
+  /**
+   * True if moving straight from here to (cx, cz) keeps clear of the agents at (ox, oz) with radii {@code or}, leaving
+   * out those marked in {@code skip} (if not null).
+   */
+  private boolean roomFor(float cx, float cz, float[] ox, float[] oz, float[] or, boolean[] skip, int n) {
+    for (int i = 0; i < n; i++) {
+      if (skip != null && skip[i]) {
+        continue;
+      }
+      final float r = this.radius + or[i];
+      final float now = (float) Math.hypot(ox[i] - this.feet.x, oz[i] - this.feet.z);
+      if ((float) Math.hypot(ox[i] - cx, oz[i] - cz) < r
+          || segmentDistance(ox[i], oz[i], this.feet.x, this.feet.z, cx, cz) < Math.min(r, now)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** True if the cells from here to (cx, cz) are all walkable. */
+  private boolean walkableLine(float cx, float cz) {
+    final int samples = (int) Math.ceil(Math.hypot(cx - this.feet.x, cz - this.feet.z) / ROOM_STEP);
+    for (int k = 1; k <= samples; k++) {
+      final float t = (float) k / samples;
+      if (!this.grid.isWalkable(this.probe.set(this.feet.x + (cx - this.feet.x) * t, this.feet.y,
+          this.feet.z + (cz - this.feet.z) * t))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * One step of making room: towards {@link #yieldTo} at most at {@link #speed}, never closer to an agent it would
+   * overlap nor off the walkable cells (it waits while blocked). It stays arrived and plans nothing; it stops there or
+   * after 2 s.
+   */
+  private void stepAside(float dt, CharacterController body) {
+    this.yieldTime += dt;
+    final float dx = this.yieldTo.x - this.feet.x;
+    final float dz = this.yieldTo.z - this.feet.z;
+    final float len = (float) Math.sqrt(dx * dx + dz * dz);
+    if (len < 0.01f || this.yieldTime > 2f || dt <= 0f) {
+      this.yielding = false;
+      halt();
+      return;
+    }
+    final float stepLen = Math.min(len, this.speed * dt);
+    final float sx = dx / len * stepLen;
+    final float sz = dz / len * stepLen;
+    if (!safeAside(sx, sz)) {
+      halt(); // wait for those making room for it (it gives up after 2 s)
+      return;
+    }
+    this.velocity.set(sx / dt, 0f, sz / dt);
+    if (body != null && body.isEnabled()) {
+      body.walk(this.velocity);
+      return;
+    }
+    final var t = entity().transform();
+    t.position().add(sx, 0f, sz);
+    this.feet.add(sx, 0f, sz);
+    final float floor = this.grid.floorHeight(this.feet);
+    if (!Float.isNaN(floor)) {
+      t.position().y += floor - this.feet.y;
+    }
+  }
+
+  /** True if moving the feet by (dx, dz) brings it no closer to an agent it would overlap and keeps it walkable. */
+  private boolean safeAside(float dx, float dz) {
+    this.neighbours.clear();
+    this.grid.agents.near(this, this.feet.x, this.feet.z, this.radius + this.grid.agents.maxRadius() + 0.5f,
+        this.neighbours);
+    final float nx = this.feet.x + dx;
+    final float nz = this.feet.z + dz;
+    final float floor = this.grid.settings().agentHeight;
+    for (int i = 0; i < this.neighbours.size(); i++) {
+      final var a = this.neighbours.get(i);
+      if (!a.isEnabled()) {
+        continue;
+      }
+      a.flatPosition(this.other);
+      if (Math.abs(this.other.y - this.feet.y) >= floor) {
+        continue;
+      }
+      final float r = this.radius + a.radius;
+      final float after = (this.other.x - nx) * (this.other.x - nx) + (this.other.z - nz) * (this.other.z - nz);
+      final float before = (this.other.x - this.feet.x) * (this.other.x - this.feet.x)
+          + (this.other.z - this.feet.z) * (this.other.z - this.feet.z);
+      if (after < r * r && after <= before) {
+        return false;
+      }
+    }
+    return !this.grid.isWalkable(this.feet) || this.grid.isWalkable(this.probe.set(nx, this.feet.y, nz));
+  }
+
+  /** Distance from (px, pz) to the segment from (ax, az) to (bx, bz). */
+  private static float segmentDistance(float px, float pz, float ax, float az, float bx, float bz) {
+    final float dx = bx - ax;
+    final float dz = bz - az;
+    final float len2 = dx * dx + dz * dz;
+    final float t = len2 > 0f ? Math.max(0f, Math.min(1f, ((px - ax) * dx + (pz - az) * dz) / len2)) : 0f;
+    return (float) Math.hypot(px - ax - dx * t, pz - az - dz * t);
+  }
+
+  /** Distance from (px, pz) to the polyline through the {@code points} x, z pairs of {@code way}. */
+  private static float wayDistance(float px, float pz, float[] way, int points) {
+    float best = points > 0 ? (float) Math.hypot(px - way[0], pz - way[1]) : Float.MAX_VALUE;
+    for (int i = 1; i < points; i++) {
+      best = Math.min(best, segmentDistance(px, pz, way[2 * i - 2], way[2 * i - 1], way[2 * i], way[2 * i + 1]));
+    }
+    return best;
   }
 
   /**
@@ -326,7 +663,7 @@ public class NavAgent extends Component {
   private Vector3f followDetour(Vector3f target) {
     final var planner = this.detourPlanner;
     for (int j = this.detour.size() - 1; j > this.detourNext; j--) {
-      if (planner.clear(this.feet, this.detour.get(j), 0f)) {
+      if (planner.clear(this.feet, this.detour.get(j), -Detour.PREFER)) {
         this.detourNext = j;
         this.bestDistance = Float.MAX_VALUE;
         break;
@@ -458,8 +795,10 @@ public class NavAgent extends Component {
     float first = Float.POSITIVE_INFINITY;
     for (int i = 0; i < this.neighbours.size(); i++) {
       final var a = this.neighbours.get(i);
-      if (finalLeg && gatheredAtMine(a)) {
-        continue; // walk up to those gathered at the goal: next to one it has arrived (safe() keeps it off them)
+      if (finalLeg && gatheredAtMine(a) || !this.detour.isEmpty() && standing(a)) {
+        // walk up to those gathered at the goal (next to one it has arrived); on a detour, which already goes round
+        // (or through, if they make room) those standing, look out only for those that move; safe() keeps it off all
+        continue;
       }
       final float dx = this.nearX[i] - this.feet.x;
       final float dz = this.nearZ[i] - this.feet.z;
@@ -469,7 +808,7 @@ public class NavAgent extends Component {
       final float wz = shares ? 2f * vz - this.velocity.z - a.velocity.z : vz - a.velocity.z;
       final float d2 = dx * dx + dz * dz;
       final float touch = this.radius + a.radius - squeeze(a);
-      final float margin = squeeze(a) > 0f ? 0f : MARGIN;
+      final float margin = squeeze(a) != 0f ? 0f : MARGIN;
       float c = d2 - (touch + margin) * (touch + margin);
       if (c <= 0f) {
         c = d2 - touch * touch; // already within the margin (e.g. gathered next to it): only touching counts
@@ -519,11 +858,23 @@ public class NavAgent extends Component {
   }
 
   /**
-   * How far it may come inside the two radii of {@code a}: {@link #SQUEEZE} while it follows a detour and {@code a}
-   * stands still (to fit through a gap the detour found), else 0.
+   * How far it may come inside the two radii of {@code a}: {@link #squeeze} while it follows a detour and {@code a}
+   * stands still (to fit through a gap the detour found; less than nothing for a character controller, which keeps
+   * its capsule off the other's), else 0.
    */
   private float squeeze(NavAgent a) {
-    return !this.detour.isEmpty() && a.velocity.x == 0f && a.velocity.z == 0f ? SQUEEZE : 0f;
+    return !this.detour.isEmpty() && standing(a) ? this.squeeze : 0f;
+  }
+
+  /** Room a character controller on the entity keeps between its capsule and others (its skins and a bit); else 0. */
+  private float skin() {
+    final var body = entity().findOrNull(CharacterController.class);
+    return body != null && body.isEnabled() ? 2f * body.skinWidth + 0.01f : 0f;
+  }
+
+  /** True if {@code a} stands still (it has no velocity). */
+  private static boolean standing(NavAgent a) {
+    return a.velocity.x == 0f && a.velocity.z == 0f;
   }
 
   private void swapNeighbours(int i, int j) {
