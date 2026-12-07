@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.UncheckedIOException;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -21,6 +22,7 @@ import engine.net.LoopbackNetwork;
 import engine.net.NetClient;
 import engine.net.NetConfig;
 import engine.net.NetServer;
+import engine.net.UdpTransport;
 import engine.net.replication.CommandSource;
 import engine.net.replication.NetworkIdentity;
 import engine.net.replication.StandardCommand;
@@ -191,5 +193,21 @@ class NetExampleTest {
     assertThrows(IllegalArgumentException.class, () -> NetOptions.parse(p));
     p.setProperty("game.netPort", "x");
     assertThrows(IllegalArgumentException.class, () -> NetOptions.parse(p));
+  }
+
+  @Test
+  void joiningAnUnknownHostFailsBeforeTheEngineStarts() {
+    final var options = new NetOptions(NetOptions.Role.JOIN, "no-such-host.invalid", 27015);
+    final var e = assertThrows(IllegalArgumentException.class, () -> CoopGame.fromOptions(options));
+    assertEquals("Cannot find host no-such-host.invalid", options.describe(e));
+  }
+
+  @Test
+  void hostingOnABusyPortFailsBeforeTheEngineStarts() {
+    try (var taken = UdpTransport.bind(0)) {
+      final var options = new NetOptions(NetOptions.Role.HOST, NetOptions.DEFAULT_HOST, taken.port());
+      final var e = assertThrows(UncheckedIOException.class, () -> CoopGame.fromOptions(options));
+      assertEquals("Port " + taken.port() + " is in use", options.describe(e));
+    }
   }
 }

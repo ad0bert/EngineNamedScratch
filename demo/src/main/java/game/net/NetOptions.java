@@ -1,5 +1,7 @@
 package game.net;
 
+import java.io.UncheckedIOException;
+import java.net.BindException;
 import java.util.Locale;
 import java.util.Properties;
 
@@ -36,6 +38,21 @@ public record NetOptions(Role role, String host, int port) {
     if (port < 1 || port > 65535) {
       throw new IllegalArgumentException("game.netPort must be 1..65535, not " + port);
     }
+  }
+
+  /**
+   * One line for the player about why hosting or joining with these options could not start (see
+   * {@link CoopGame#fromOptions}): {@code "Port 27015 is in use"} for a busy port, otherwise the exception's message,
+   * e.g. {@code "Cannot find host no-such-host.invalid"}.
+   */
+  public String describe(RuntimeException e) {
+    if (e instanceof UncheckedIOException && e.getCause() instanceof BindException) {
+      return "Port " + this.port + " is in use";
+    }
+    if (e instanceof UncheckedIOException && e.getCause() != null) {
+      return e.getMessage() + ": " + e.getCause().getMessage();
+    }
+    return String.valueOf(e.getMessage());
   }
 
   /** The options from the JVM's system properties, or null when {@code game.net} is not set. */

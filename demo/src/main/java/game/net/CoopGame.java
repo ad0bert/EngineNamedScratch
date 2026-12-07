@@ -1,5 +1,6 @@
 package game.net;
 
+import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -72,12 +73,29 @@ public final class CoopGame implements Game {
   /**
    * Hosts or joins over UDP, as the options say. {@code NetConfig.forGame(engine)} lets only the same game, version and
    * networked plugins connect; the connection is encrypted by default.
+   *
+   * <p>
+   * The host's port is bound and the host name looked up here, before the engine starts, so that a mistake is reported
+   * at once rather than from inside the game loop.
+   *
+   * @throws UncheckedIOException     when hosting and the port cannot be opened (a {@link java.net.BindException}
+   *                                  cause: the port is in use)
+   * @throws IllegalArgumentException when joining and the host name cannot be resolved
+   *                                  ({@code "Cannot find host ..."})
    */
   public static CoopGame fromOptions(NetOptions options) {
     return switch (options.role()) {
-      case HOST -> host(engine -> new NetServer(UdpTransport.bind(options.port()), NetConfig.forGame(engine)));
-      case JOIN -> join(engine -> new NetClient(UdpTransport.open(),
-          new InetSocketAddress(options.host(), options.port()), NetConfig.forGame(engine)));
+      case HOST -> {
+        final var transport = UdpTransport.bind(options.port());
+        yield host(engine -> new NetServer(transport, NetConfig.forGame(engine)));
+      }
+      case JOIN -> {
+        final var address = new InetSocketAddress(options.host(), options.port()); // looks the name up
+        if (address.isUnresolved()) {
+          throw new IllegalArgumentException("Cannot find host " + options.host());
+        }
+        yield join(engine -> new NetClient(UdpTransport.open(), address, NetConfig.forGame(engine)));
+      }
     };
   }
 

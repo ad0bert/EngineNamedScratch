@@ -1,5 +1,6 @@
 package engine.net;
 
+import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
@@ -79,13 +80,28 @@ public final class NetClient implements StepHook, AutoCloseable {
   /** Packets dropped because they were malformed, for diagnostics. */
   @Getter private long malformedPackets;
 
-  /** A client using the system clock. It owns the transport and closes it in {@link #close()}. */
+  /**
+   * A client using the system clock. It owns the transport and closes it in {@link #close()}.
+   *
+   * @throws IllegalArgumentException if {@code server} is an {@link InetSocketAddress} whose host name could not be
+   *                                  resolved (an unknown host); the message names the host, e.g.
+   *                                  {@code "Cannot find host no-such-host.invalid"}
+   */
   public NetClient(Transport transport, SocketAddress server, NetConfig config) {
     this(transport, server, config, System::nanoTime);
   }
 
-  /** {@code clock} gives the time in nanoseconds (tests drive it by hand). */
+  /**
+   * {@code clock} gives the time in nanoseconds (tests drive it by hand).
+   *
+   * @throws IllegalArgumentException if {@code server} is an {@link InetSocketAddress} whose host name could not be
+   *                                  resolved (an unknown host); the message names the host, e.g.
+   *                                  {@code "Cannot find host no-such-host.invalid"}
+   */
   public NetClient(Transport transport, SocketAddress server, NetConfig config, LongSupplier clock) {
+    if (server instanceof InetSocketAddress inet && inet.isUnresolved()) {
+      throw new IllegalArgumentException("Cannot find host " + inet.getHostString());
+    }
     this.transport = transport;
     this.server = server;
     this.config = config;
