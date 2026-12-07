@@ -194,11 +194,15 @@ public class NavGrid {
   }
 
   /**
-   * Blocks or frees the floor nearest to {@code position} in its cell (a door, a fire); returns false if there is
-   * none. A position with an infinite or NaN coordinate, or outside the grid, has none: false, nothing changes.
+   * Blocks or frees the floor nearest to {@code position} in its cell (a door, a fire). The nearest floor is picked
+   * whether it is blocked or not, so the call is idempotent: blocking (or freeing) the same position twice changes the
+   * same floor once and never reaches another floor of the cell, such as the storey above. Returns true if the cell
+   * has a floor (also when it already had {@code value}), false only when there is no floor in the cell; a position
+   * with an infinite or NaN coordinate, or outside the grid, has none: false, nothing changes.
    */
   public boolean setBlocked(Vector3f position, boolean value) {
-    final int node = nearestNode(position, 0, !value); // freeing: the blocked floors count too
+    // blocked floors count too: else a repeated block skips the blocked floor and blocks the next one of the cell
+    final int node = nearestNode(position, 0, true);
     if (node < 0) {
       return false;
     }
