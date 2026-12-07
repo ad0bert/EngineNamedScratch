@@ -5,6 +5,7 @@ import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.net.StandardSocketOptions;
+import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.nio.channels.DatagramChannel;
 import java.nio.channels.UnresolvedAddressException;
@@ -47,9 +48,14 @@ public final class UdpTransport implements Transport {
    * Listens on the given address, e.g. {@code new InetSocketAddress(InetAddress.getLoopbackAddress(), 0)}.
    *
    * @throws UncheckedIOException if the socket cannot be opened, e.g. because the port is already in use (the cause is
-   *                              then a {@link java.net.BindException}); the message names the address and port
+   *                              then a {@link java.net.BindException}) or the address's host name could not be
+   *                              resolved (an {@link UnknownHostException}); the message names the address and port
    */
   public static UdpTransport bind(InetSocketAddress address) {
+    if (address.isUnresolved()) {
+      throw new UncheckedIOException("Cannot open a UDP socket on " + address + ": cannot find host",
+          new UnknownHostException(address.getHostString()));
+    }
     DatagramChannel ch = null;
     try {
       ch = DatagramChannel.open();

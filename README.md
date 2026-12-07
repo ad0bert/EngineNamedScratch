@@ -411,8 +411,9 @@ guest.client().connect();
 `DisconnectReason.SERVER_FULL`. Change it with `NetConfig.forGame(engine).withMaxClients(16)` (1 to 4096) on the host.
 
 Two mistakes a player makes are reported at once, before anything is sent, so the game can show them instead of a
-stack trace: a host name that cannot be found makes `new NetClient(...)` throw an `IllegalArgumentException`
-("Cannot find host ..."), and a port that is already in use makes `UdpTransport.bind` throw an `UncheckedIOException`
+stack trace: a host name that cannot be found makes `new NetClient(...)` on a `UdpTransport` throw an
+`IllegalArgumentException` ("Cannot find host ...", and the transport is closed; other transports get the address as
+it is), and a port that is already in use makes `UdpTransport.bind` throw an `UncheckedIOException`
 with a `java.net.BindException` cause. The demo looks the name up and binds the port before the engine starts
 (`CoopGame.fromOptions`), prints one line such as `Cannot find host no-such-host.invalid` or
 `Port 27015 is in use` and exits with code 1:

@@ -83,9 +83,12 @@ public final class NetClient implements StepHook, AutoCloseable {
   /**
    * A client using the system clock. It owns the transport and closes it in {@link #close()}.
    *
-   * @throws IllegalArgumentException if {@code server} is an {@link InetSocketAddress} whose host name could not be
-   *                                  resolved (an unknown host); the message names the host, e.g.
-   *                                  {@code "Cannot find host no-such-host.invalid"}
+   * @throws IllegalArgumentException if {@code transport} is a {@link UdpTransport} and {@code server} is an
+   *                                  {@link InetSocketAddress} whose host name could not be resolved (an unknown
+   *                                  host); the message names the host, e.g.
+   *                                  {@code "Cannot find host no-such-host.invalid"}. The transport is closed then.
+   *                                  Other transports get the address as it is (a relay may name its peers with
+   *                                  unresolved addresses).
    */
   public NetClient(Transport transport, SocketAddress server, NetConfig config) {
     this(transport, server, config, System::nanoTime);
@@ -94,13 +97,19 @@ public final class NetClient implements StepHook, AutoCloseable {
   /**
    * {@code clock} gives the time in nanoseconds (tests drive it by hand).
    *
-   * @throws IllegalArgumentException if {@code server} is an {@link InetSocketAddress} whose host name could not be
-   *                                  resolved (an unknown host); the message names the host, e.g.
-   *                                  {@code "Cannot find host no-such-host.invalid"}
+   * @throws IllegalArgumentException if {@code transport} is a {@link UdpTransport} and {@code server} is an
+   *                                  {@link InetSocketAddress} whose host name could not be resolved (an unknown
+   *                                  host); the message names the host, e.g.
+   *                                  {@code "Cannot find host no-such-host.invalid"}. The transport is closed then.
+   *                                  Other transports get the address as it is (a relay may name its peers with
+   *                                  unresolved addresses).
    */
   public NetClient(Transport transport, SocketAddress server, NetConfig config, LongSupplier clock) {
-    if (server instanceof InetSocketAddress inet && inet.isUnresolved()) {
-      throw new IllegalArgumentException("Cannot find host " + inet.getHostString());
+    if (transport instanceof UdpTransport && server instanceof InetSocketAddress inet && inet.isUnresolved()) {
+      transport.close(); // this client owned it
+      final String host = inet.getHostString();
+      throw new IllegalArgumentException(host.isBlank() ? "Cannot find host: no host name given"
+          : "Cannot find host " + host);
     }
     this.transport = transport;
     this.server = server;
