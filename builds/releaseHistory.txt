@@ -1,3 +1,17 @@
+Version 0.11.0
+Crowds, wrapping text and a multiplayer example. Contains:
+- Navigation: NavAgents on one NavGrid avoid each other (avoidOthers, on by default; radius, avoidanceRange), gather
+  round a shared destination, plan detours round standing agents, and arrived agents may step aside for a member of
+  their group (breaking: set avoidOthers = false for the old movement); NavGrid.isReachable; findPath answers
+  unreachable goals at once
+- Fixes: agents sent to one destination all arrive (#26); setBlocked(position, false) frees a blocked floor (#31);
+  agents no longer freeze next to standing agents (#34); NavGrid and NavAgent no longer hang on infinite, NaN or very
+  far positions (#35)
+- UI: Gui.textArea wraps long lines at word boundaries (breaking: textArea(label, value, lines, false) for the old
+  behaviour)
+- Demo: multiplayer example (-Dgame.net=host / join, -Dgame.netHost) and a "Multiplayer quick start" in the README;
+  -Ddemo.companions=<n> and G (wander) to try agent avoidance
+
 Version 0.10.0
 Networking for co-op games, an engine without a window, plugins and custom shaders. Contains:
 - Engine without a window: Engine.runHeadless (real time), startHeadless + runTicks (as fast as wanted, for tests),
