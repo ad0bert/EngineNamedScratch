@@ -232,14 +232,17 @@ public class Gui {
 
   /**
    * Starts a panel with a title bar at x, y. Its background is as tall as the panel's content was in the last frame
-   * (immediate mode only knows the height once everything is laid out).
+   * (immediate mode only knows the height once everything is laid out); {@link #panelHeight(String)} returns that
+   * height, so a game can place the panel by its size, e.g. keep it on screen:
+   * {@code y = Math.min(y, screenHeight - gui.panelHeight(title))}. A panel drawn for the first time is
+   * {@link #panelTitleHeight()} tall.
    */
   public void beginPanel(String title, float x, float y, float width) {
     this.panelId = title;
     this.panelX = x;
     this.panelY = y;
     this.panelWidth = width;
-    final float titleHeight = lineHeight() + 2f * this.style.padding;
+    final float titleHeight = panelTitleHeight();
     final float height = this.panelHeights.getOrDefault(title, titleHeight);
     if (this.interactive && inside(x, y, width, height)) {
       this.overPanel = true;
@@ -258,6 +261,35 @@ public class Gui {
     }
     this.panelHeights.put(this.panelId, this.cursorY - this.panelY + this.style.padding - this.style.spacing);
     this.panelId = "";
+  }
+
+  /**
+   * The height of the panel with this title as laid out by the last completed {@link #endPanel()}: exactly the height
+   * {@link #beginPanel} gives the panel's background in the next frame. While the panel is being drawn (between
+   * {@code beginPanel} and {@code endPanel}) this is still the previous frame's value, never a partial height. Rows
+   * added or removed show up from the frame after they were drawn.
+   *
+   * @param title the panel's title, as passed to {@link #beginPanel}
+   * @return the height in pixels, or {@code -1f} if the panel was not laid out yet (never ended with
+   *         {@code endPanel})
+   */
+  public float panelHeight(String title) {
+    return this.panelHeights.getOrDefault(title, -1f);
+  }
+
+  /**
+   * The height of a panel's title bar as {@link #beginPanel} draws it: the {@link Style#font}'s line height plus twice
+   * {@link Style#padding}. A panel that was never drawn is this tall in its first frame, so it is the lower bound
+   * for estimating a panel before {@link #panelHeight(String)} knows it.
+   *
+   * @return the title bar height in pixels, measured with the canvas of the current (or last) frame
+   * @throws IllegalStateException if {@link #begin} was never called, so there is no canvas to measure text with
+   */
+  public float panelTitleHeight() {
+    if (this.ui == null) {
+      throw new IllegalStateException("panelTitleHeight() needs a canvas: call begin(...) first");
+    }
+    return lineHeight() + 2f * this.style.padding;
   }
 
   /** Lays out the next {@code columns} widgets side by side, sharing the panel's width. */

@@ -2,6 +2,7 @@ package engine.ui;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
@@ -276,6 +277,90 @@ class GuiTest {
     assertTrue(shortened.length() * 8f <= 188f);
     assertEquals("ab", Gui.edit("abc", "\b"));
     assertEquals("", Gui.edit("", "\b\b"));
+  }
+
+  // ---- panel heights -----------------------------------------------------------------------------------------
+
+  private void options(int labels) {
+    this.canvas = new FakeCanvas();
+    this.gui.begin(this.canvas, 800, 600, true);
+    this.gui.beginPanel("Options", 10f, 10f, 200f);
+    for (int i = 0; i < labels; i++) {
+      this.gui.label("row " + i);
+    }
+    this.gui.button("Back");
+    this.gui.endPanel();
+    this.gui.end();
+  }
+
+  @Test
+  void panelHeightIsTheHeightTheNextFrameGivesThePanelBackground() {
+    options(2);
+    final float height = this.gui.panelHeight("Options");
+    // title 28, padding 6, two labels (16 + 4 each), a button (28 + 4), less the last spacing, plus padding
+    assertEquals(28f + 6f + 2f * (16f + 4f) + ROW - 4f + 6f, height, 1e-4f);
+    options(2);
+    final var background = this.canvas.rects.get(0);
+    assertEquals(height, background[3], 0f, "beginPanel draws the background exactly that tall");
+    assertEquals(10f, background[1], 0f);
+  }
+
+  @Test
+  void panelHeightOfAPanelNeverDrawnIsMinusOne() {
+    assertEquals(-1f, this.gui.panelHeight("Nope"), 0f);
+    options(1);
+    assertEquals(-1f, this.gui.panelHeight("Nope"), 0f);
+  }
+
+  @Test
+  void panelHeightFollowsAddedAndRemovedRows() {
+    options(1);
+    final float one = this.gui.panelHeight("Options");
+    options(2);
+    assertEquals(one + 16f + 4f, this.gui.panelHeight("Options"), 1e-4f, "one label row and its spacing more");
+    options(1);
+    assertEquals(one, this.gui.panelHeight("Options"), 0f);
+  }
+
+  @Test
+  void panelTitleHeightIsTheTitleBarBeginPanelDraws() {
+    this.gui.begin(this.canvas, 800, 600, true);
+    assertEquals(16f + 2f * 6f, this.gui.panelTitleHeight(), 0f);
+    this.gui.end();
+
+    this.gui.style.padding = 10f;
+    this.canvas = new FakeCanvas();
+    this.gui.begin(this.canvas, 800, 600, true);
+    assertEquals(16f + 2f * 10f, this.gui.panelTitleHeight(), 0f);
+    this.gui.beginPanel("Fresh", 10f, 10f, 200f); // never drawn: the background is just the title bar
+    final var background = this.canvas.rects.get(0);
+    final var titleBar = this.canvas.rects.get(1);
+    assertEquals(this.gui.panelTitleHeight(), background[3], 0f);
+    assertEquals(this.gui.panelTitleHeight(), titleBar[3], 0f);
+    this.gui.endPanel();
+    this.gui.end();
+  }
+
+  @Test
+  void panelTitleHeightNeedsACanvas() {
+    assertThrows(IllegalStateException.class, () -> new Gui(this.input, this.clipboard).panelTitleHeight());
+  }
+
+  @Test
+  void panelHeightWhileThePanelIsDrawnIsTheLastCompletedValue() {
+    options(1);
+    final float last = this.gui.panelHeight("Options");
+    this.canvas = new FakeCanvas();
+    this.gui.begin(this.canvas, 800, 600, true);
+    this.gui.beginPanel("Options", 10f, 10f, 200f);
+    for (int i = 0; i < 5; i++) {
+      this.gui.label("row " + i);
+    }
+    assertEquals(last, this.gui.panelHeight("Options"), 0f, "not a partial height");
+    this.gui.button("Back");
+    this.gui.endPanel();
+    this.gui.end();
+    assertEquals(last + 4f * (16f + 4f), this.gui.panelHeight("Options"), 1e-4f);
   }
 
   // ---- keyboard ----------------------------------------------------------------------------------------------

@@ -578,7 +578,9 @@ and movement, lag compensation and security, and `docs/design/networking.md` for
   boundaries (visually only: Up/Down, clicks and selection follow the wrapped lines, the area scrolls vertically;
   `textArea(label, value, lines, false)` keeps one unwrapped, sideways-scrolling line per line break), word-wrapped
   paragraphs, scroll regions, rows;
-  Tab/Shift+Tab focus navigation with Space/Enter to press.
+  Tab/Shift+Tab focus navigation with Space/Enter to press. `gui.panelHeight(title)` is a panel's height as laid
+  out in the last frame (`-1f` before it was drawn once) and `gui.panelTitleHeight()` its title bar, to place panels
+  by their size.
 - **Physics:** box, sphere, capsule and cylinder colliders, convex hulls of point clouds (quickhull with a vertex
   cap, the solid's own mass and inertia; contacts with any other shape through GJK/EPA and clipped face manifolds),
   triangle-mesh colliders for static or kinematic level geometry (BVH, one- or two-sided), compound bodies (several
@@ -735,7 +737,18 @@ bound how far it turns. For a sky, set `engine.backend().settings().sky = Sky.pr
 `Sky.image(HdrLoader.load(stream))`). Mark scenery that rarely or never moves with `MeshRenderer.setStaticGeometry(true)`; if it does move, the engine
 notices at the next fixed step (call `invalidate()` to apply it in the same frame). For menus and tools, create a
 `Gui` and call its widgets from an overlay; `engine.setClickCapturesMouse(() -> !gui.wantsMouse())` keeps clicks on
-widgets from grabbing the mouse. Sound: `entity.add(new AudioSource(res.sound("audio/hum.ogg"))).playOnStart = true`,
+widgets from grabbing the mouse. To keep a panel on screen (or centre or anchor it), place it by the height it was
+laid out with in the last frame:
+
+```java
+float h = gui.panelHeight("Options"); // -1f until the panel was drawn once
+if (h < 0) {
+  h = gui.panelTitleHeight();         // first frame: just the title bar
+}
+gui.beginPanel("Options", x, Math.max(0, Math.min(y, screenHeight - h)), 240);
+```
+
+Sound: `entity.add(new AudioSource(res.sound("audio/hum.ogg"))).playOnStart = true`,
 or `engine.audio().play(clip, position)` for one-shots. Animation: `entity.add(new Animator()).play(clip)`, or
 `res.gltf("models/hero.glb").instantiate(scene)` and play its clips by name. Saving:
 `new SceneSerializer().save(scene, engine.serialization(), path)`; prefabs: `Prefab.load("prefabs/x.json", serializer)
