@@ -1,3 +1,14 @@
+Version 0.12.0
+Clear network errors, panel heights and repeatable blocking. Contains:
+- UI: Gui.panelHeight(title) (height as laid out the last frame, -1f before the first) and Gui.panelTitleHeight(),
+  to centre panels, keep them on screen or anchor them to an edge (#42, requested in #41)
+- Networking: new NetClient(...) on a UdpTransport with an unknown host throws IllegalArgumentException("Cannot find
+  host ...") at once and closes the transport; UdpTransport.send no longer throws for such addresses; UdpTransport.bind
+  with an unresolved address throws the documented UncheckedIOException instead of UnresolvedAddressException (#27)
+- Fixes: a repeated NavGrid.setBlocked on the same cell changes the same floor and no longer blocks the storey above;
+  it returns false only when the cell has no floor (#36)
+- Demo: the co-op example reports an unknown host or a busy port in one line and exits with code 1
+
 Version 0.11.0
 Crowds, wrapping text and a multiplayer example. Contains:
 - Navigation: NavAgents on one NavGrid avoid each other (avoidOthers, on by default; radius, avoidanceRange), gather
