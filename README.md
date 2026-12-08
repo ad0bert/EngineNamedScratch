@@ -407,6 +407,30 @@ engine.addStepHook(guest);
 guest.client().connect();
 ```
 
+`NetConfig.forGame` lets at most 8 clients connect (plus the host's own player); a ninth is refused with
+`DisconnectReason.SERVER_FULL`. Change it with `NetConfig.forGame(engine).withMaxClients(16)` (1 to 4096) on the host.
+
+Two mistakes a player makes are reported at once, before anything is sent, so the game can show them instead of a
+stack trace: a host name that cannot be found makes `new NetClient(...)` on a `UdpTransport` throw an
+`IllegalArgumentException` ("Cannot find host ...", and the transport is closed; other transports get the address as
+it is), and a port that is already in use makes `UdpTransport.bind` throw an `UncheckedIOException`
+with a `java.net.BindException` cause. The demo looks the name up and binds the port before the engine starts
+(`CoopGame.fromOptions`), prints one line such as `Cannot find host no-such-host.invalid` or
+`Port 27015 is in use` and exits with code 1:
+
+```java
+try {
+  transport = UdpTransport.bind(port);
+} catch (UncheckedIOException e) {
+  show(e.getCause() instanceof BindException ? "Port " + port + " is in use" : e.getMessage());
+}
+try {
+  client = new NetClient(UdpTransport.open(), new InetSocketAddress(hostName, port), NetConfig.forGame(engine));
+} catch (IllegalArgumentException e) {
+  show(e.getMessage());                                        // "Cannot find host <hostName>"
+}
+```
+
 Try it with two terminals (or two machines: use the host's address for `game.netHost` and open UDP port 27015):
 
 ```bash

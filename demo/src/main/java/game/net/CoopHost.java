@@ -25,7 +25,7 @@ import engine.net.replication.ServerReplication;
  * <li>Both spawn types are registered ({@link CoopWorld#registerSpawners}), the same as on every client.</li>
  * <li>The host's own player is spawned with owner {@link NetworkIdentity#HOST} and driven by the local input
  * ({@link ServerReplication#setLocalPlayer}).</li>
- * <li>Each client that connects gets a player owned by it ({@code spawn(type, position, rotation, owner, data)}):
+ * <li>Each client that connects gets a player owned by it ({@code spawn(type, position, owner)}):
  * that client predicts it; when the client leaves, the replication despawns it.</li>
  * <li>The bell's score is a {@link Bell} ({@link engine.net.replication.NetState}); a ring is announced with the
  * {@value #RANG} RPC.</li>

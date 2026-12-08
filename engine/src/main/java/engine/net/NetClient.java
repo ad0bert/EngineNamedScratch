@@ -1,5 +1,6 @@
 package engine.net;
 
+import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
@@ -79,13 +80,37 @@ public final class NetClient implements StepHook, AutoCloseable {
   /** Packets dropped because they were malformed, for diagnostics. */
   @Getter private long malformedPackets;
 
-  /** A client using the system clock. It owns the transport and closes it in {@link #close()}. */
+  /**
+   * A client using the system clock. It owns the transport and closes it in {@link #close()}.
+   *
+   * @throws IllegalArgumentException if {@code transport} is a {@link UdpTransport} and {@code server} is an
+   *                                  {@link InetSocketAddress} whose host name could not be resolved (an unknown
+   *                                  host); the message names the host, e.g.
+   *                                  {@code "Cannot find host no-such-host.invalid"}. The transport is closed then.
+   *                                  Other transports get the address as it is (a relay may name its peers with
+   *                                  unresolved addresses).
+   */
   public NetClient(Transport transport, SocketAddress server, NetConfig config) {
     this(transport, server, config, System::nanoTime);
   }
 
-  /** {@code clock} gives the time in nanoseconds (tests drive it by hand). */
+  /**
+   * {@code clock} gives the time in nanoseconds (tests drive it by hand).
+   *
+   * @throws IllegalArgumentException if {@code transport} is a {@link UdpTransport} and {@code server} is an
+   *                                  {@link InetSocketAddress} whose host name could not be resolved (an unknown
+   *                                  host); the message names the host, e.g.
+   *                                  {@code "Cannot find host no-such-host.invalid"}. The transport is closed then.
+   *                                  Other transports get the address as it is (a relay may name its peers with
+   *                                  unresolved addresses).
+   */
   public NetClient(Transport transport, SocketAddress server, NetConfig config, LongSupplier clock) {
+    if (transport instanceof UdpTransport && server instanceof InetSocketAddress inet && inet.isUnresolved()) {
+      transport.close(); // this client owned it
+      final String host = inet.getHostString();
+      throw new IllegalArgumentException(host.isBlank() ? "Cannot find host: no host name given"
+          : "Cannot find host " + host);
+    }
     this.transport = transport;
     this.server = server;
     this.config = config;

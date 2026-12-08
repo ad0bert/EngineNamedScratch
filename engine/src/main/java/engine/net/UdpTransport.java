@@ -5,8 +5,11 @@ import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.net.StandardSocketOptions;
+import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.nio.channels.DatagramChannel;
+import java.nio.channels.UnresolvedAddressException;
+import java.nio.channels.UnsupportedAddressTypeException;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -14,6 +17,10 @@ import lombok.extern.slf4j.Slf4j;
  * UDP through a non-blocking {@link DatagramChannel}. The operating system queues arriving packets until the next
  * {@link #receive}, which the server or client calls once per update step; the receive buffer is made large enough
  * for a step's worth of traffic.
+ *
+ * <p>
+ * Sending never throws: a packet that cannot be sent (no route, an unresolved or unsupported address) is dropped and
+ * logged at debug level, like a packet lost on the way.
  */
 @Slf4j
 public final class UdpTransport implements Transport {
@@ -27,13 +34,28 @@ public final class UdpTransport implements Transport {
     this.local = channel.getLocalAddress();
   }
 
-  /** Listens on {@code port} on every network interface (0: a free port, see {@link #localAddress()}). */
+  /**
+   * Listens on {@code port} on every network interface (0: a free port, see {@link #localAddress()}).
+   *
+   * @throws UncheckedIOException if the socket cannot be opened, e.g. because the port is already in use (the cause is
+   *                              then a {@link java.net.BindException}); the message names the address and port
+   */
   public static UdpTransport bind(int port) {
     return bind(new InetSocketAddress(port));
   }
 
-  /** Listens on the given address, e.g. {@code new InetSocketAddress(InetAddress.getLoopbackAddress(), 0)}. */
+  /**
+   * Listens on the given address, e.g. {@code new InetSocketAddress(InetAddress.getLoopbackAddress(), 0)}.
+   *
+   * @throws UncheckedIOException if the socket cannot be opened, e.g. because the port is already in use (the cause is
+   *                              then a {@link java.net.BindException}) or the address's host name could not be
+   *                              resolved (an {@link UnknownHostException}); the message names the address and port
+   */
   public static UdpTransport bind(InetSocketAddress address) {
+    if (address.isUnresolved()) {
+      throw new UncheckedIOException("Cannot open a UDP socket on " + address + ": cannot find host",
+          new UnknownHostException(address.getHostString()));
+    }
     DatagramChannel ch = null;
     try {
       ch = DatagramChannel.open();
@@ -63,7 +85,7 @@ public final class UdpTransport implements Transport {
   public void send(SocketAddress to, ByteBuffer packet) {
     try {
       this.channel.send(packet, to);
-    } catch (IOException e) {
+    } catch (IOException | UnresolvedAddressException | UnsupportedAddressTypeException e) {
       if (this.sendErrors++ % 1000 == 0) {
         log.debug("Could not send to {}: {}", to, e.toString());
       }
