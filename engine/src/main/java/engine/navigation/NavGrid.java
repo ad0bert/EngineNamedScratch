@@ -313,6 +313,66 @@ public class NavGrid {
     return out;
   }
 
+  /**
+   * True if walking straight from {@code a} to {@code b} on the XZ plane stays on walkable cells: {@code a} stands on
+   * a floor (within a step of its height) and every cell the segment passes over, in order, has a floor within a step
+   * of the last one. Exact, not sampled: a segment that cuts the corner of a cell by a hair passes over it, and one
+   * that goes through a cell corner needs the two cells beside the corner too. False if either point is not finite.
+   */
+  boolean walkableLine(Vector3f a, Vector3f b) {
+    if (!finite(a) || !finite(b)) {
+      return false;
+    }
+    final float step = this.settings.stepHeight;
+    final float cs = this.settings.cellSize;
+    int cx = cellX(a.x);
+    int cz = cellZ(a.z);
+    int node = nodeAt(cx, cz, a.y, step);
+    if (node < 0) {
+      return false;
+    }
+    final int ex = cellX(b.x);
+    final int ez = cellZ(b.z);
+    final float dx = b.x - a.x;
+    final float dz = b.z - a.z;
+    final int sx = dx > 0f ? 1 : -1;
+    final int sz = dz > 0f ? 1 : -1;
+    final float inf = Float.POSITIVE_INFINITY;
+    final float deltaX = dx != 0f ? cs / Math.abs(dx) : inf;
+    final float deltaZ = dz != 0f ? cs / Math.abs(dz) : inf;
+    float maxX = dx != 0f ? (this.minX + (cx + (dx > 0f ? 1 : 0)) * cs - a.x) / dx : inf;
+    float maxZ = dz != 0f ? (this.minZ + (cz + (dz > 0f ? 1 : 0)) * cs - a.z) / dz : inf;
+    // one cell per crossing, and the segment ends in b's cell: more crossings mean rounding went astray
+    for (int left = Math.abs(ex - cx) + Math.abs(ez - cz); cx != ex || cz != ez; left--) {
+      if (left <= 0 || Math.min(maxX, maxZ) > 1f + 1e-4f) {
+        return false;
+      }
+      final float y = this.heights[node];
+      if (Math.abs(maxX - maxZ) <= 1e-6f) {
+        // through a cell corner: the cells on both sides of it count too
+        if (nodeAt(cx + sx, cz, y, step) < 0 || nodeAt(cx, cz + sz, y, step) < 0) {
+          return false;
+        }
+        cx += sx;
+        cz += sz;
+        maxX += deltaX;
+        maxZ += deltaZ;
+        left--;
+      } else if (maxX < maxZ) {
+        cx += sx;
+        maxX += deltaX;
+      } else {
+        cz += sz;
+        maxZ += deltaZ;
+      }
+      node = nodeAt(cx, cz, y, step);
+      if (node < 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   // ---- cells and nodes -----------------------------------------------------------------------------------------
 
   private int cellX(float x) {

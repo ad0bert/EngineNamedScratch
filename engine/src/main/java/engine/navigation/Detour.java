@@ -9,9 +9,13 @@ import org.joml.Vector3f;
  * Plans a short way round agents that stand still, for a {@link NavAgent} that is stuck among them (for example in
  * the middle of a group gathered at a point). The grid's cells are too coarse to pass between two agents, so this
  * searches a finer square lattice in a window round the agent and the point where it rejoins its path: a lattice point
- * is free if the grid is walkable there and it is at least the two radii away from every standing agent. The result is
- * straightened like {@link NavGrid#findPath}. If the rejoin point cannot be reached, the way leads as near to it as
- * possible.
+ * is free if the grid is walkable there and it is at least the two radii away from every standing agent (a diagonal
+ * step also needs the two lattice points beside it walkable, so it does not cut the corner of a cell without floor).
+ * The result is straightened like {@link NavGrid#findPath}, along lines that stay on walkable cells
+ * ({@link NavGrid#walkableLine}). If the rejoin point cannot be reached in that window but the search got to its
+ * edge, it searches again in the widest window ({@link #MAX_SIDE} lattice cells); if it still cannot be reached, the
+ * way leads as near to it as possible, to a point from which it is in walkable straight sight (not round the far
+ * side of a wall).
  *
  * <p>
  * Agents that may make room (see {@link NavAgent}) are added as soft blockers: the search may cross them, at a
@@ -54,11 +58,21 @@ final class Detour {
   private boolean[] closed = new boolean[0];
   private int[] heap = new int[0];
   private float[] heapKey = new float[0];
+  /**
+   * Per lattice cell of the window: inside a hard blocker ({@link #HARD}), inside a soft one ({@link #SOFT}), within
+   * {@link #PREFER} beyond a hard one ({@link #CLOSE}).
+   */
+  private byte[] kinds = new byte[0];
+  private static final byte HARD = 1;
+  private static final byte SOFT = 2;
+  private static final byte CLOSE = 4;
   private int heapSize;
   /** Lattice cells of the last way found, from the start (before straightening). */
   private int[] cells = new int[0];
   private int cellCount;
   private boolean reached;
+  /** The last search reached the edge of its window (a wider one might find more). */
+  private boolean edge;
   /** Points written by the last {@link #way}. */
   int wayCount;
 
@@ -140,7 +154,7 @@ final class Detour {
   /**
    * True if walking straight from {@code a} to {@code b} keeps the reach (less {@code slack} metres) of every blocker
    * that the last way does not cross and that {@code a} is not already inside, and, when {@code a} is walkable, stays on
-   * walkable cells.
+   * walkable cells (every cell it passes over, see {@link NavGrid#walkableLine}).
    */
   boolean clear(Vector3f a, Vector3f b, float slack) {
     final float dx = b.x - a.x;
@@ -169,23 +183,7 @@ final class Detour {
         return false;
       }
     }
-    if (!this.grid.isWalkable(a)) {
-      return true;
-    }
-    final float len = (float) Math.sqrt(len2);
-    final float stride = Math.min(STEP, this.grid.settings().cellSize * 0.5f);
-    final int samples = (int) Math.ceil(len / stride);
-    float y = a.y;
-    for (int k = 1; k <= samples; k++) {
-      final float t = (float) k / samples;
-      this.probe.set(a.x + dx * t, y, a.z + dz * t);
-      final float floor = this.grid.floorHeight(this.probe);
-      if (Float.isNaN(floor)) {
-        return false;
-      }
-      y = floor;
-    }
-    return true;
+    return !this.grid.isWalkable(a) || this.grid.walkableLine(a, b);
   }
 
   /**
@@ -201,96 +199,15 @@ final class Detour {
     }
     this.cellCount = 0;
     this.step = Math.min(STEP, this.grid.settings().cellSize * 0.5f);
-    float minX = Math.min(from.x, to.x) - BORDER;
-    float minZ = Math.min(from.z, to.z) - BORDER;
-    final float extent = Math.max(Math.max(from.x, to.x) + BORDER - minX, Math.max(from.z, to.z) + BORDER - minZ);
-    this.side = Math.min(MAX_SIDE, (int) Math.ceil(extent / this.step) + 1);
-    // keep the agent near the middle if the window had to be cut
-    final float half = this.side * this.step * 0.5f;
-    if (extent > this.side * this.step) {
-      minX = from.x - half;
-      minZ = from.z - half;
+    int best = search(from, to, false);
+    if (!this.reached && this.edge) {
+      // the way round may lie outside the window (a long row of agents): look in the widest one before settling for
+      // the nearest point
+      best = search(from, to, true);
     }
-    this.x0 = minX;
-    this.z0 = minZ;
-    final int n = this.side * this.side;
-    if (this.cost.length < n) {
-      this.cost = new float[n];
-      this.heights = new float[n];
-      this.parent = new int[n];
-      this.closed = new boolean[n];
-      this.heap = new int[n];
-      this.heapKey = new float[n];
-    }
-    Arrays.fill(this.cost, 0, n, Float.MAX_VALUE);
-    Arrays.fill(this.closed, 0, n, false);
-    this.heapSize = 0;
-    final int start = index(from.x, from.z);
-    if (start < 0) {
+    if (best < 0) {
       return false;
     }
-    this.cost[start] = 0f;
-    this.heights[start] = from.y;
-    this.parent[start] = -1;
-    push(start, heuristic(start, to));
-    int best = start;
-    float bestH = heuristic(start, to);
-    final int goal = index(to.x, to.z);
-    while (this.heapSize > 0) {
-      final int cur = pop();
-      if (this.closed[cur]) {
-        continue;
-      }
-      this.closed[cur] = true;
-      final float h = heuristic(cur, to);
-      if (h < bestH) {
-        bestH = h;
-        best = cur;
-      }
-      if (cur == goal) {
-        break;
-      }
-      final int cx = cur % this.side;
-      final int cz = cur / this.side;
-      for (int dz = -1; dz <= 1; dz++) {
-        for (int dx = -1; dx <= 1; dx++) {
-          if (dx == 0 && dz == 0) {
-            continue;
-          }
-          final int nx = cx + dx;
-          final int nz = cz + dz;
-          if (nx < 0 || nz < 0 || nx >= this.side || nz >= this.side) {
-            continue;
-          }
-          final int nb = nz * this.side + nx;
-          if (this.closed[nb]) {
-            continue;
-          }
-          final float px = this.x0 + (nx + 0.5f) * this.step;
-          final float pz = this.z0 + (nz + 0.5f) * this.step;
-          final float c = this.cost[cur] + (dx != 0 && dz != 0 ? SQRT2 : 1f) * this.step
-              * (soft(px, pz) ? SOFT_COST : close(px, pz) ? CLOSE_COST : 1f);
-          if (c >= this.cost[nb]) {
-            continue;
-          }
-          if (blocked(px, pz)) {
-            continue;
-          }
-          final float floor = this.grid.floorHeight(this.probe.set(px, this.heights[cur], pz));
-          if (Float.isNaN(floor)) {
-            continue;
-          }
-          this.cost[nb] = c;
-          this.heights[nb] = floor;
-          this.parent[nb] = cur;
-          push(nb, c + heuristic(nb, to));
-        }
-      }
-    }
-    if (best == start) {
-      return false;
-    }
-    this.reached = best == goal;
     // the lattice cells from the start to the best one, then straightened
     int count = 0;
     for (int c = best; c >= 0; c = this.parent[c]) {
@@ -332,46 +249,181 @@ final class Detour {
       at.set(out.get(out.size() - 1));
       i = j;
     }
-    if (best == goal && !blocked(to.x, to.z)) {
+    final var before = out.size() > 1 ? out.get(out.size() - 2) : from;
+    if (this.reached && !blocked(to.x, to.z) && (!this.grid.isWalkable(before) || this.grid.walkableLine(before, to))) {
       out.get(out.size() - 1).set(to); // end on the rejoin point itself, not the lattice cell holding it
     }
     return true;
   }
 
+  /**
+   * Searches the lattice from {@code from} towards {@code to} in a window {@link #BORDER} round both, or (if
+   * {@code wide}) in the widest window ({@link #MAX_SIDE} cells) centred between them. Sets {@link #reached} and
+   * returns the lattice cell the way ends on: {@code to}'s own, or else the one nearest to {@code to} from which
+   * {@code to} is in walkable sight (so not one behind a wall, round its end); -1 if there is none nearer than the
+   * start.
+   */
+  private int search(Vector3f from, Vector3f to, boolean wide) {
+    float minX;
+    float minZ;
+    if (wide) {
+      this.side = MAX_SIDE;
+      final float half = this.side * this.step * 0.5f;
+      minX = (from.x + to.x) * 0.5f - half;
+      minZ = (from.z + to.z) * 0.5f - half;
+    } else {
+      minX = Math.min(from.x, to.x) - BORDER;
+      minZ = Math.min(from.z, to.z) - BORDER;
+      final float extent = Math.max(Math.max(from.x, to.x) + BORDER - minX, Math.max(from.z, to.z) + BORDER - minZ);
+      this.side = Math.min(MAX_SIDE, (int) Math.ceil(extent / this.step) + 1);
+      // keep the agent near the middle if the window had to be cut
+      final float half = this.side * this.step * 0.5f;
+      if (extent > this.side * this.step) {
+        minX = from.x - half;
+        minZ = from.z - half;
+      }
+    }
+    this.x0 = minX;
+    this.z0 = minZ;
+    this.reached = false;
+    this.edge = false;
+    final int n = this.side * this.side;
+    if (this.cost.length < n) {
+      this.cost = new float[n];
+      this.heights = new float[n];
+      this.parent = new int[n];
+      this.closed = new boolean[n];
+      this.heap = new int[n];
+      this.heapKey = new float[n];
+      this.kinds = new byte[n];
+    }
+    Arrays.fill(this.cost, 0, n, Float.MAX_VALUE);
+    Arrays.fill(this.closed, 0, n, false);
+    this.heapSize = 0;
+    final int start = index(from.x, from.z);
+    if (start < 0) {
+      return -1;
+    }
+    markBlockers();
+    this.cost[start] = 0f;
+    this.heights[start] = from.y;
+    this.parent[start] = -1;
+    push(start, heuristic(start, to));
+    int best = start;
+    float bestH = heuristic(start, to);
+    final int goal = index(to.x, to.z);
+    final var at = new Vector3f();
+    while (this.heapSize > 0) {
+      final int cur = pop();
+      if (this.closed[cur]) {
+        continue;
+      }
+      this.closed[cur] = true;
+      if (cur == goal) {
+        this.reached = true;
+        return cur;
+      }
+      final float h = heuristic(cur, to);
+      if (h < bestH && this.grid.walkableLine(point(cur, at), to)) {
+        bestH = h;
+        best = cur;
+      }
+      final int cx = cur % this.side;
+      final int cz = cur / this.side;
+      if (cx == 0 || cz == 0 || cx == this.side - 1 || cz == this.side - 1) {
+        this.edge = true;
+      }
+      for (int dz = -1; dz <= 1; dz++) {
+        for (int dx = -1; dx <= 1; dx++) {
+          if (dx == 0 && dz == 0) {
+            continue;
+          }
+          final int nx = cx + dx;
+          final int nz = cz + dz;
+          if (nx < 0 || nz < 0 || nx >= this.side || nz >= this.side) {
+            continue;
+          }
+          final int nb = nz * this.side + nx;
+          if (this.closed[nb]) {
+            continue;
+          }
+          final float px = this.x0 + (nx + 0.5f) * this.step;
+          final float pz = this.z0 + (nz + 0.5f) * this.step;
+          final byte kind = this.kinds[nb];
+          final float c = this.cost[cur] + (dx != 0 && dz != 0 ? SQRT2 : 1f) * this.step
+              * ((kind & SOFT) != 0 ? SOFT_COST : (kind & CLOSE) != 0 ? CLOSE_COST : 1f);
+          if (c >= this.cost[nb]) {
+            continue;
+          }
+          if ((kind & HARD) != 0) {
+            continue;
+          }
+          if (dx != 0 && dz != 0 && !(floor(cur, cx + dx, cz) && floor(cur, cx, cz + dz))) {
+            continue; // a diagonal step could cut the corner of a cell without a floor
+          }
+          final float floor = this.grid.floorHeight(this.probe.set(px, this.heights[cur], pz));
+          if (Float.isNaN(floor)) {
+            continue;
+          }
+          this.cost[nb] = c;
+          this.heights[nb] = floor;
+          this.parent[nb] = cur;
+          push(nb, c + heuristic(nb, to));
+        }
+      }
+    }
+    return best == start ? -1 : best;
+  }
+
+  /** True if the grid has a floor at lattice point (x, z) within a step of the floor at lattice cell {@code from}. */
+  private boolean floor(int from, int x, int z) {
+    return !Float.isNaN(this.grid.floorHeight(this.probe.set(this.x0 + (x + 0.5f) * this.step, this.heights[from],
+        this.z0 + (z + 0.5f) * this.step)));
+  }
+
+  /**
+   * Fills {@link #kinds} for the window: each blocker marks the lattice points within its reach (and, if hard, within
+   * {@link #PREFER} beyond it); a lattice point is inside if its distance to the blocker is less than the reach.
+   */
+  private void markBlockers() {
+    Arrays.fill(this.kinds, 0, this.side * this.side, (byte) 0);
+    for (int i = 0; i < this.blockerCount * STRIDE; i += STRIDE) {
+      final float bx = this.blockers[i];
+      final float bz = this.blockers[i + 1];
+      final boolean hard = this.blockers[i + 3] < 0f;
+      final float reach = this.blockers[i + 2];
+      final float outer = hard ? reach + PREFER : reach;
+      final int ax = Math.max(0, (int) Math.floor((bx - outer - this.x0) / this.step) - 1);
+      final int az = Math.max(0, (int) Math.floor((bz - outer - this.z0) / this.step) - 1);
+      final int ex = Math.min(this.side - 1, (int) Math.ceil((bx + outer - this.x0) / this.step) + 1);
+      final int ez = Math.min(this.side - 1, (int) Math.ceil((bz + outer - this.z0) / this.step) + 1);
+      for (int z = az; z <= ez; z++) {
+        final float dz = bz - (this.z0 + (z + 0.5f) * this.step);
+        for (int x = ax; x <= ex; x++) {
+          final float dx = bx - (this.x0 + (x + 0.5f) * this.step);
+          final float d2 = dx * dx + dz * dz;
+          final int cell = z * this.side + x;
+          if (d2 < reach * reach) {
+            this.kinds[cell] |= hard ? HARD : SOFT;
+          }
+          if (hard && d2 < outer * outer) {
+            this.kinds[cell] |= CLOSE;
+          }
+        }
+      }
+    }
+  }
+
+  /** True if (x, z) is within the reach of a hard blocker. */
   private boolean blocked(float x, float z) {
-    return inside(x, z, false);
-  }
-
-  private boolean soft(float x, float z) {
-    return inside(x, z, true);
-  }
-
-  /** True if (x, z) is within {@link #PREFER} beyond the reach of a hard blocker. */
-  private boolean close(float x, float z) {
     for (int i = 0; i < this.blockerCount * STRIDE; i += STRIDE) {
       if (this.blockers[i + 3] < 0f) {
         final float dx = this.blockers[i] - x;
         final float dz = this.blockers[i + 1] - z;
-        final float reach = this.blockers[i + 2] + PREFER;
+        final float reach = this.blockers[i + 2];
         if (dx * dx + dz * dz < reach * reach) {
           return true;
         }
-      }
-    }
-    return false;
-  }
-
-  /** True if (x, z) is within the reach of a soft (or, with {@code soft} false, a hard) blocker. */
-  private boolean inside(float x, float z, boolean soft) {
-    for (int i = 0; i < this.blockerCount * STRIDE; i += STRIDE) {
-      if (this.blockers[i + 3] >= 0f != soft) {
-        continue;
-      }
-      final float dx = this.blockers[i] - x;
-      final float dz = this.blockers[i + 1] - z;
-      final float reach = this.blockers[i + 2];
-      if (dx * dx + dz * dz < reach * reach) {
-        return true;
       }
     }
     return false;

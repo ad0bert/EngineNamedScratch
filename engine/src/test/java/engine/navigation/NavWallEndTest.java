@@ -1,0 +1,320 @@
+package engine.navigation;
+
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Random;
+
+import org.joml.Vector3f;
+import org.junit.jupiter.api.Test;
+
+import engine.ecs.ComponentUpdateSystem;
+import engine.ecs.Entity;
+import engine.ecs.Scene;
+import engine.messaging.MessageService;
+import engine.physics.BoxCollider;
+import engine.physics.CapsuleCollider;
+import engine.physics.CharacterController;
+import engine.physics.PhysicsSystem;
+
+/**
+ * Agents that avoid each other next to the end of a wall stay on the walkable cells, and their detours round standing
+ * agents stay on the near side of the wall (#39).
+ */
+class NavWallEndTest {
+  private static final double DT = 1.0 / 60.0;
+  /** Height of a capsule's origin above the floor when it stands on it (half height + radius + a little). */
+  private static final float STANDING = 0.6f + 0.3f + 0.01f;
+  /** Where groups gather: next to the end of the wall, beside it, round its end and further along it. */
+  private static final Vector3f[] GOALS = { new Vector3f(0.75f, 0f, -0.75f), new Vector3f(0.75f, 0f, -0.25f),
+      new Vector3f(-0.75f, 0f, -0.75f), new Vector3f(0.75f, 0f, -2.25f) };
+
+  /**
+   * A flat 20 x 20 floor (top at y = 0) with a wall along x = 0 from z = -10 that ends in open floor at z = 0; agents
+   * with or without a character controller. Counts the steps on which an agent watched stands off the walkable cells.
+   */
+  private static final class World {
+    final PhysicsSystem physics = new PhysicsSystem(new MessageService());
+    final Scene scene = new Scene();
+    final ComponentUpdateSystem components = new ComponentUpdateSystem();
+    final NavGrid grid;
+    final boolean controllers;
+    /** Agent-steps off the walkable cells, and the first of them. */
+    int off;
+    String firstOff;
+    /** Agent-steps with a capsule lifted off the floor (onto another capsule or the wall: physics, not navigation). */
+    int lifted;
+    int steps;
+
+    World(boolean controllers) {
+      this.controllers = controllers;
+      final var floor = new Entity("floor");
+      floor.transform().position().set(0f, -0.5f, 0f);
+      floor.add(new BoxCollider(10f, 0.5f, 10f));
+      this.scene.add(floor);
+      final var wall = new Entity("wall");
+      wall.transform().position().set(0f, 1f, -5f);
+      wall.add(new BoxCollider(0.25f, 1f, 5f));
+      this.scene.add(wall);
+      this.scene.flush();
+      this.grid = NavGrid.bake(this.physics, this.scene, new NavGrid.Settings(), -10f, -2f, -10f, 10f, 6f, 10f);
+    }
+
+    NavAgent agent(float x, float z) {
+      final var e = new Entity("agent");
+      final NavAgent a;
+      if (this.controllers) {
+        e.transform().position().set(x, STANDING, z);
+        e.add(new CapsuleCollider(0.3f, 0.6f));
+        e.add(new CharacterController());
+        a = e.add(new NavAgent(this.grid));
+      } else {
+        e.transform().position().set(x, 0f, z);
+        a = e.add(new NavAgent(this.grid));
+        a.radius = 0.3f;
+      }
+      this.scene.add(e);
+      return a;
+    }
+
+    /** One step at 60 Hz; counts the agents of {@code watched} that stand off the walkable cells. */
+    void step(List<NavAgent> watched) {
+      this.components.update(this.scene, DT);
+      if (this.controllers) {
+        this.physics.update(this.scene, DT);
+      }
+      this.steps++;
+      final var probe = new Vector3f();
+      for (final var a : watched) {
+        final var p = a.entity().transform().position();
+        if (Math.abs(p.y - (this.controllers ? STANDING : 0f)) > 0.3f) {
+          this.lifted++;
+          continue;
+        }
+        if (!this.grid.isWalkable(probe.set(p.x, 0f, p.z))) {
+          if (this.off++ == 0) {
+            this.firstOff = "step " + this.steps + " at " + p;
+          }
+        }
+      }
+    }
+
+    /** A walkable point on the floor {@code distance} from {@code from} at {@code angle} or, if not, turned on a bit. */
+    Vector3f floorPoint(Vector3f from, float distance, double angle) {
+      final var p = new Vector3f();
+      for (double a = angle;; a += 0.3) {
+        p.set(from.x + distance * (float) Math.cos(a), 0f, from.z + distance * (float) Math.sin(a));
+        if (this.grid.isWalkable(p)) {
+          return p;
+        }
+      }
+    }
+
+    /** {@code n} agents from 6 m round {@code goal} (the first at {@code offset} radians) gathered there. */
+    List<NavAgent> gathered(int n, double offset, Vector3f goal) {
+      final List<NavAgent> group = new ArrayList<>();
+      for (int i = 0; i < n; i++) {
+        final var p = floorPoint(goal, 6f, Math.PI * 2.0 * i / n + offset);
+        group.add(agent(p.x, p.z));
+      }
+      this.scene.flush();
+      group.forEach(a -> a.setDestination(goal));
+      for (int s = 0; s < 1800 && !group.stream().allMatch(NavAgent::hasArrived); s++) {
+        step(List.of());
+      }
+      return group;
+    }
+  }
+
+  // ---- criterion 1: leaving a group at a wall end -----------------------------------------------------------------
+
+  /**
+   * A group of 6 or 12 (by {@code seed}) gathered next to the wall end leaves for floor points 5 m away, one at a time
+   * or all together; returns the world after checking that, without controllers, all of them got there.
+   */
+  private static World leave(boolean controllers, boolean together, long seed) {
+    final var rnd = new Random(seed);
+    final var w = new World(controllers);
+    final var goal = GOALS[(int) (seed % GOALS.length)];
+    final var group = w.gathered(rnd.nextBoolean() ? 6 : 12, rnd.nextDouble() * 6.0, goal);
+    final List<NavAgent> order = new ArrayList<>(group);
+    Collections.shuffle(order, rnd);
+    final String name = "seed " + seed + (together ? ", all together" : ", one at a time") + ", controller "
+        + controllers;
+    if (together) {
+      order.forEach(a -> a.setDestination(w.floorPoint(goal, 5f, rnd.nextDouble() * Math.PI * 2.0)));
+      for (int s = 0; s < 1800 && !group.stream().allMatch(NavAgent::hasArrived); s++) {
+        w.step(group);
+      }
+    } else {
+      for (final var a : order) {
+        a.setDestination(w.floorPoint(goal, 5f, rnd.nextDouble() * Math.PI * 2.0));
+        for (int s = 0; s < 900 && !a.hasArrived(); s++) {
+          w.step(List.of(a));
+        }
+      }
+    }
+    if (!controllers) {
+      assertTrue(group.stream().allMatch(NavAgent::hasArrived), name + ": all got out");
+    }
+    assertTrue(w.off == 0, name + ": " + w.off + " agent-steps off the walkable cells, first " + w.firstOff);
+    return w;
+  }
+
+  @Test
+  void agentsLeavingAGroupAtAWallEndStayOnTheWalkableCells() {
+    for (final boolean controllers : new boolean[] { false, true }) {
+      for (final boolean together : new boolean[] { false, true }) {
+        for (long seed = 1; seed <= 15; seed++) {
+          leave(controllers, together, seed);
+        }
+      }
+    }
+  }
+
+  // ---- criterion 2: detours next to a wall ------------------------------------------------------------------------
+
+  /** Length of the polyline from {@code from} through {@code points}, on the XZ plane. */
+  private static float length(Vector3f from, List<Vector3f> points) {
+    float sum = 0f;
+    var at = from;
+    for (final var p : points) {
+      sum += (float) Math.hypot(p.x - at.x, p.z - at.z);
+      at = p;
+    }
+    return sum;
+  }
+
+  /** True if every point every centimetre along the polyline from {@code from} through {@code points} is walkable. */
+  private static boolean walkable(NavGrid grid, Vector3f from, List<Vector3f> points) {
+    var at = from;
+    final var probe = new Vector3f();
+    for (final var p : points) {
+      final int samples = Math.max(1, (int) Math.ceil(Math.hypot(p.x - at.x, p.z - at.z) / 0.01));
+      for (int k = 0; k <= samples; k++) {
+        final float t = (float) k / samples;
+        if (!grid.isWalkable(probe.set(at.x + (p.x - at.x) * t, 0f, at.z + (p.z - at.z) * t))) {
+          return false;
+        }
+      }
+      at = p;
+    }
+    return true;
+  }
+
+  /** Looks at a detour planned from {@code from} past a row of agents whose last one stands at x = {@code rowEnd}. */
+  private interface DetourCheck {
+    void check(NavGrid grid, Vector3f from, List<Vector3f> detour, float rowEnd);
+  }
+
+  /**
+   * A walker next to the wall end walks south along the wall; a row of {@code count} agents standing still, side by
+   * side from the wall eastwards, is in its way. Hands every detour it plans (with where it stood) to {@code check}
+   * until it arrives or 15 s have passed, and returns whether it arrived.
+   */
+  private static boolean pastARow(boolean controllers, int count, float rowZ, DetourCheck check) {
+    final var w = new World(controllers);
+    final var walker = w.agent(0.75f, -0.25f);
+    for (int i = 0; i < count; i++) {
+      w.agent(0.75f + 0.6f * i, rowZ);
+    }
+    w.scene.flush();
+    w.step(List.of());
+    walker.setDestination(new Vector3f(0.75f, 0f, -6.25f));
+    final float rowEnd = 0.75f + 0.6f * (count - 1);
+    List<Vector3f> last = List.of();
+    for (int s = 0; s < 900 && !walker.hasArrived(); s++) {
+      final var before = new Vector3f(walker.entity().transform().position());
+      w.step(List.of(walker));
+      final var detour = walker.detour();
+      if (!detour.isEmpty() && !detour.equals(last)) {
+        last = new ArrayList<>();
+        for (final var p : detour) {
+          last.add(new Vector3f(p));
+        }
+        check.check(w.grid, new Vector3f(before.x, 0f, before.z), last, rowEnd);
+      }
+      assertTrue(walker.entity().transform().position().x > 0f, "the walker stays east of the wall");
+    }
+    assertTrue(w.off == 0, w.off + " steps off the walkable cells, first " + w.firstOff);
+    return walker.hasArrived();
+  }
+
+  @Test
+  void aDetourNextToAWallStaysOnTheWalkableCellsOnTheNearSide() {
+    for (final boolean controllers : new boolean[] { false, true }) {
+      for (final float rowZ : new float[] { -0.75f, -1.25f, -2.25f }) {
+        final int[] detours = { 0 };
+        final boolean arrived = pastARow(controllers, 6, rowZ, (grid, from, detour, rowEnd) -> {
+          detours[0]++;
+          final String name = "controller " + controllers + ", row at z " + rowZ + ", detour " + detour + " from "
+              + from;
+          assertTrue(walkable(grid, from, detour), name + ": every segment is on walkable cells");
+          for (final var p : detour) {
+            assertTrue(p.x > 0f, name + ": on the near side of the wall");
+          }
+          // straight round the east end of the row (walker and row radius beyond its last agent) to the detour's end
+          final var round = new Vector3f(rowEnd + 0.6f, 0f, rowZ);
+          final var end = detour.get(detour.size() - 1);
+          final float straight = (float) (Math.hypot(round.x - from.x, round.z - from.z)
+              + Math.hypot(end.x - round.x, end.z - round.z));
+          final float len = length(from, detour);
+          assertTrue(len <= 2f * straight, name + ": " + len + " m long, straight round the group " + straight + " m");
+        });
+        assertTrue(detours[0] > 0, "controller " + controllers + ", row at z " + rowZ + ": it plans a detour");
+        assertTrue(arrived, "controller " + controllers + ", row at z " + rowZ + ": it gets past the row");
+      }
+    }
+  }
+
+  @Test
+  void aDetourDoesNotLeadRoundTheFarSideOfTheWall() {
+    // the row is too long for the detour's search window (QA on PR #38: the detour went round the end of the wall to
+    // the point nearest the rejoin point on the far side, then walked back into the wall)
+    for (final boolean controllers : new boolean[] { false, true }) {
+      pastARow(controllers, 8, -1.25f, (grid, from, detour, rowEnd) -> {
+        for (final var p : detour) {
+          assertTrue(p.x > 0f, "controller " + controllers + ": detour " + detour + " stays on the near side");
+        }
+      });
+    }
+  }
+
+  // ---- the exact line test the detours use ------------------------------------------------------------------------
+
+  @Test
+  void walkableLineSeesTheCornerOfACellWithoutFloor() {
+    final var w = new World(false);
+    final var grid = w.grid;
+    // the cells of the wall and the margin for the agent's radius (x from -0.5 to 0.5) end at z = 0.5: the cell at
+    // (0.25, 0.25) has no floor, those at (0.75, 0.25) and (0.25, 0.75) have
+    assertFalse(grid.isWalkable(new Vector3f(0.25f, 0f, 0.25f)));
+    assertTrue(grid.isWalkable(new Vector3f(0.75f, 0f, 0.25f)));
+    assertTrue(grid.isWalkable(new Vector3f(0.25f, 0f, 0.75f)));
+    // a line from (0.95, 0.1) to (0.1, 0.83) passes 1 cm inside the corner of the cell at (0.25, 0.25)
+    final var a = new Vector3f(0.95f, 0f, 0.1f);
+    final var b = new Vector3f(0.1f, 0f, 0.83f);
+    assertTrue(grid.isWalkable(a) && grid.isWalkable(b));
+    assertFalse(grid.walkableLine(a, b), "cuts the corner");
+    assertFalse(grid.walkableLine(b, a), "cuts the corner, the other way");
+    // the sampled test the detours used before (every 0.1 m) did not see it
+    final int samples = (int) Math.ceil(a.distance(b) / 0.1f);
+    boolean sampled = true;
+    for (int k = 0; k <= samples; k++) {
+      final float t = (float) k / samples;
+      sampled &= grid.isWalkable(new Vector3f(a.x + (b.x - a.x) * t, 0f, a.z + (b.z - a.z) * t));
+    }
+    assertTrue(sampled, "sampling every 0.1 m misses the corner");
+    assertTrue(grid.walkableLine(new Vector3f(0.92f, 0f, 0.58f), new Vector3f(0.58f, 0f, 0.92f)), "passes it");
+    assertTrue(grid.walkableLine(a, new Vector3f(3.9f, 0f, -4.1f)), "along the wall");
+    assertFalse(grid.walkableLine(a, new Vector3f(-0.9f, 0f, -1f)), "through the wall");
+    assertFalse(grid.walkableLine(a, new Vector3f(Float.NaN, 0f, 0f)));
+    assertTrue(grid.walkableLine(a, a), "a point on the floor");
+    // through the corner of the cell exactly: the cells on both sides of the corner count
+    assertFalse(grid.walkableLine(new Vector3f(0.75f, 0f, 0.25f), new Vector3f(0.25f, 0f, 0.75f)));
+    assertTrue(grid.walkableLine(new Vector3f(0.75f, 0f, 0.75f), new Vector3f(1.25f, 0f, 1.25f)));
+  }
+}
