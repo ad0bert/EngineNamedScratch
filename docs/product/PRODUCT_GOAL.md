@@ -15,9 +15,14 @@ Linux.
 3. **The maintainer** (Peter): wants the core kept general, well tested and easy to release.
 
 ## Current focus (next releases)
-- [ ] Close the most painful "Known limitations" in README.md (pick and order these, e.g. terrain splatting,
-      heightfield colliders, nav agents avoiding each other, UI text wrapping)
-- [ ] Make the networking from v0.10.0 easy to adopt: a small multiplayer example and docs
+- [ ] Close the most painful "Known limitations" in README.md, in this order:
+  1. Terrain splatting: splat weights by height and slope (#48), then a built-in splat shader and a
+     `Terrain.build` option.
+  2. Heightfield colliders for terrain (instead of triangle meshes).
+  3. Navigation avoidance edge cases next to walls (#39).
+  Done: nav agents avoiding each other and UI text wrapping (v0.11.0).
+- [x] Make the networking from v0.10.0 easy to adopt: a small multiplayer example and docs (v0.11.0: co-op example
+      in `demo` and "Multiplayer quick start" in README; clearer errors in v0.12.0, follow-up #49)
 - [ ] Keep `mvn test` fast and GPU-free; every new feature testable headless
 
 ## Success criteria
