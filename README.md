@@ -615,9 +615,9 @@ and movement, lag compensation and security, and `docs/design/networking.md` for
   gets stuck.
   Agents of the same grid step around each other (`avoidOthers`, on by default): each picks the sampled velocity that
   stays clear of its nearest neighbours longest while turning least, never comes closer to another agent than their
-  `radius`es together and never steps off the walkable cells (every update checks where its step ends, also with no
-  neighbour near; a `CharacterController` can still be pushed by physics, e.g. by another capsule); neighbours come
-  from buckets, not an all-pairs loop.
+  `radius`es together and, once it stands on a walkable cell, never steps off the walkable cells (every update
+  checks where its step ends, also with no neighbour near; a `CharacterController` can still be pushed by physics,
+  e.g. by another capsule); neighbours come from buckets, not an all-pairs loop.
   Avoidance is per `NavGrid`: agents on different grids ignore each other. Agents sent to the same spot gather
   round it: one that comes within `stopDistance` of an agent that already arrived there has arrived too, instead of
   circling it. An agent stuck among agents that stand still plans a short detour round them on a fine lattice (every
@@ -784,9 +784,10 @@ or `engine.audio().play(clip, position)` for one-shots. Animation: `entity.add(n
   their own group leaving it, not for others passing or coming in, and only two deep (one asks one more); one shut in
   by agents that do not avoid, by agents of another group or by more than that waits until they move. Getting out of
   a gathered group can take several seconds (up to about 10 s for the agent on the goal of a group of 12). A detour
-  round standing agents is searched in a window at most 9.6 m across (less with cells under 0.2 m): a row of
-  standing agents longer than that, from a wall across the agent's way, is not walked round (the agent waits until
-  they move).
+  round standing agents is searched in windows at most 38.4 m across (less with grid cells under 0.2 m), centred
+  between the agent and the point 3 m along its path where it rejoins it: a row of standing agents across its way
+  (for example from a wall) that reaches up to about 15 m sideways past the agent is walked round, past a longer one
+  the agent waits until they move.
 - At most 8 lights per frame in a forward renderer; only the first directional light has cascaded shadows and at most
   4 point or spot lights cast shadows. Reflection probes need a sky (they replace its light), are captured once
   (or every `refreshFrames`), at most one per frame, see only opaque surfaces, and at most four apply per frame

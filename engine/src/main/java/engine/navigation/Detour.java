@@ -13,9 +13,12 @@ import org.joml.Vector3f;
  * step also needs the two lattice points beside it walkable, so it does not cut the corner of a cell without floor).
  * The result is straightened like {@link NavGrid#findPath}, along lines that stay on walkable cells
  * ({@link NavGrid#walkableLine}). If the rejoin point cannot be reached in that window but the search got to its
- * edge, it searches again in the widest window ({@link #MAX_SIDE} lattice cells); if it still cannot be reached, the
- * way leads as near to it as possible, to a point from which it is in walkable straight sight (not round the far
- * side of a wall).
+ * edge, it searches again in the widest window ({@link #MAX_SIDE} lattice cells, centred between the agent and the
+ * rejoin point) and, if the rejoin point is free, in ones two and four times as wide with lattice cells as much
+ * larger (each lattice step then checked with {@link NavGrid#walkableLine}), so a way round a long row of agents is
+ * found if it stays within 19.2 m of that centre (with cells of 0.2 m or more). If it still cannot be reached, the
+ * way leads as near to it as possible on the fine lattice, to a point from which it is in walkable straight sight
+ * (not round the far side of a wall).
  *
  * <p>
  * Agents that may make room (see {@link NavAgent}) are added as soft blockers: the search may cross them, at a
@@ -28,6 +31,11 @@ final class Detour {
   private static final float BORDER = 1.5f;
   /** Largest window side in lattice cells; longer detours are cut to the part near the agent. */
   private static final int MAX_SIDE = 96;
+  /**
+   * How often the widest window may double (with its lattice cells, so the cost stays that of {@link #MAX_SIDE}
+   * squared) when the way round is not found in it: up to 4 x 96 lattice cells of 0.1 m, 38.4 m across.
+   */
+  private static final int WIDEN = 2;
   private static final float SQRT2 = (float) Math.sqrt(2.0);
   /** Cost of a lattice step inside a soft blocker, as a multiple of a free one. */
   private static final float SOFT_COST = 6f;
@@ -52,6 +60,8 @@ final class Detour {
   private float x0;
   private float z0;
   private float step;
+  /** The finest lattice side, {@link #STEP} or half a grid cell; wider windows use a multiple of it. */
+  private float fine;
   private float[] cost = new float[0];
   private float[] heights = new float[0];
   private int[] parent = new int[0];
@@ -192,18 +202,47 @@ final class Detour {
    * is no way that gets nearer to {@code to} than {@code from} is.
    */
   boolean plan(Vector3f from, Vector3f to, List<Vector3f> out) {
+    return plan(from, to, out, null);
+  }
+
+  /**
+   * Adds the blockers a wider window needs: before searching a window wider than the first, {@link #plan} asks for
+   * those up to {@code radius} metres from the start (its farthest corner) that were not added yet.
+   */
+  interface Widening {
+    void reach(float radius);
+  }
+
+  /**
+   * Like {@link #plan(Vector3f, Vector3f, List)}, asking {@code widening} (if not null) for the blockers of each wider
+   * window before searching it.
+   */
+  boolean plan(Vector3f from, Vector3f to, List<Vector3f> out, Widening widening) {
     out.clear();
     this.reached = false;
     for (int b = 0; b < this.blockerCount * STRIDE; b += STRIDE) {
       this.blockers[b + 4] = 0f;
     }
     this.cellCount = 0;
-    this.step = Math.min(STEP, this.grid.settings().cellSize * 0.5f);
+    this.fine = Math.min(STEP, this.grid.settings().cellSize * 0.5f);
+    this.step = this.fine;
     int best = search(from, to, false);
     if (!this.reached && this.edge) {
-      // the way round may lie outside the window (a long row of agents): look in the widest one before settling for
-      // the nearest point
+      // the way round may lie outside the window (a long row of agents): look in the widest one, then (if the rejoin
+      // point is free) in ones twice and four times as wide on coarser lattices, before settling for the nearest point
+      widen(from, to, widening);
       best = search(from, to, true);
+      final boolean free = !blocked(to.x, to.z) && this.grid.isWalkable(to);
+      for (int level = 1; level <= WIDEN && free && !this.reached && this.edge; level++) {
+        this.step = this.fine * (1 << level);
+        widen(from, to, widening);
+        best = search(from, to, true);
+      }
+      if (!this.reached && this.step != this.fine) {
+        // none got there: the fine lattice's nearest point is the better one
+        this.step = this.fine;
+        best = search(from, to, true);
+      }
     }
     if (best < 0) {
       return false;
@@ -256,12 +295,21 @@ final class Detour {
     return true;
   }
 
+  /** Asks {@code widening} for the blockers of the widest window at the current {@link #step}. */
+  private void widen(Vector3f from, Vector3f to, Widening widening) {
+    if (widening != null) {
+      final float half = MAX_SIDE * this.step * 0.5f;
+      widening.reach((float) Math.hypot((to.x - from.x) * 0.5f, (to.z - from.z) * 0.5f) + half * SQRT2);
+    }
+  }
+
   /**
-   * Searches the lattice from {@code from} towards {@code to} in a window {@link #BORDER} round both, or (if
-   * {@code wide}) in the widest window ({@link #MAX_SIDE} cells) centred between them. Sets {@link #reached} and
-   * returns the lattice cell the way ends on: {@code to}'s own, or else the one nearest to {@code to} from which
-   * {@code to} is in walkable sight (so not one behind a wall, round its end); -1 if there is none nearer than the
-   * start.
+   * Searches the lattice of side {@link #step} from {@code from} towards {@code to} in a window {@link #BORDER} round
+   * both, or (if {@code wide}) in the widest window ({@link #MAX_SIDE} cells) centred between them. Sets
+   * {@link #reached} and returns the lattice cell the way ends on: {@code to}'s own (on a coarser lattice than
+   * {@link #fine}, also one within a lattice side of {@code to} in walkable sight of it), or else the one nearest to
+   * {@code to} from which {@code to} is in walkable sight (so not one behind a wall, round its end); -1 if there is
+   * none nearer than the start.
    */
   private int search(Vector3f from, Vector3f to, boolean wide) {
     float minX;
@@ -313,6 +361,9 @@ final class Detour {
     float bestH = heuristic(start, to);
     final int goal = index(to.x, to.z);
     final var at = new Vector3f();
+    final var line = new Vector3f();
+    final boolean coarse = this.step > this.fine;
+    final boolean toFree = coarse && !blocked(to.x, to.z);
     while (this.heapSize > 0) {
       final int cur = pop();
       if (this.closed[cur]) {
@@ -324,6 +375,11 @@ final class Detour {
         return cur;
       }
       final float h = heuristic(cur, to);
+      if (coarse && h <= this.step && toFree && this.grid.walkableLine(point(cur, at), to)) {
+        // a coarse lattice cell's centre may lie in a wall's margin or an agent's reach next to the rejoin point
+        this.reached = true;
+        return cur;
+      }
       if (h < bestH && this.grid.walkableLine(point(cur, at), to)) {
         bestH = h;
         best = cur;
@@ -358,7 +414,13 @@ final class Detour {
           if ((kind & HARD) != 0) {
             continue;
           }
-          if (dx != 0 && dz != 0 && !(floor(cur, cx + dx, cz) && floor(cur, cx, cz + dz))) {
+          if (coarse) {
+            // a lattice cell wider than half a grid cell: every step must stay on walkable cells (from the agent
+            // itself on the first one, as the start cell's centre may not be walkable)
+            if (!this.grid.walkableLine(cur == start ? from : point(cur, at), line.set(px, 0f, pz))) {
+              continue;
+            }
+          } else if (dx != 0 && dz != 0 && !(floor(cur, cx + dx, cz) && floor(cur, cx, cz + dz))) {
             continue; // a diagonal step could cut the corner of a cell without a floor
           }
           final float floor = this.grid.floorHeight(this.probe.set(px, this.heights[cur], pz));

@@ -5,8 +5,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 
 import org.joml.Vector3f;
 import org.junit.jupiter.api.Test;
@@ -29,6 +33,14 @@ class NavWallEndTest {
   /** Height of a capsule's origin above the floor when it stands on it (half height + radius + a little). */
   private static final float STANDING = 0.6f + 0.3f + 0.01f;
   /** Where groups gather: next to the end of the wall, beside it, round its end and further along it. */
+  /**
+   * Farthest a capsule moves sideways in one step by walking, in metres (3 m/s at 60 Hz is 0.05 m; this leaves room
+   * for the controller's own corrections). Physics can pop two capsules that overlap apart by much more (QA on PR #56
+   * saw 0.53 m in one step), which can put a capsule off the walkable cells whatever navigation does: that is the
+   * capsule pop the ticket leaves out of scope, so from such a jump until the agent is back on a walkable cell it is
+   * not counted as off. Without a controller there is no physics and every step counts.
+   */
+  private static final float POP = 0.2f;
   private static final Vector3f[] GOALS = { new Vector3f(0.75f, 0f, -0.75f), new Vector3f(0.75f, 0f, -0.25f),
       new Vector3f(-0.75f, 0f, -0.75f), new Vector3f(0.75f, 0f, -2.25f) };
 
@@ -47,7 +59,15 @@ class NavWallEndTest {
     String firstOff;
     /** Agent-steps with a capsule lifted off the floor (onto another capsule or the wall: physics, not navigation). */
     int lifted;
+    /**
+     * Agent-steps of capsules that physics pushed sideways (see {@link #POP}) and that are not back on the walkable
+     * cells yet; not counted as off.
+     */
+    int pushed;
     int steps;
+    /** Where each watched agent stood after the last step, and the capsules pushed off and not back yet. */
+    private final Map<NavAgent, Vector3f> last = new HashMap<>();
+    private final Set<NavAgent> popped = new HashSet<>();
 
     World(boolean controllers) {
       this.controllers = controllers;
@@ -90,11 +110,24 @@ class NavWallEndTest {
       final var probe = new Vector3f();
       for (final var a : watched) {
         final var p = a.entity().transform().position();
+        final var before = this.last.put(a, new Vector3f(p));
         if (Math.abs(p.y - (this.controllers ? STANDING : 0f)) > 0.3f) {
           this.lifted++;
           continue;
         }
-        if (!this.grid.isWalkable(probe.set(p.x, 0f, p.z))) {
+        final boolean walkable = this.grid.isWalkable(probe.set(p.x, 0f, p.z));
+        if (this.controllers && before != null && Math.hypot(p.x - before.x, p.z - before.z) > POP) {
+          this.popped.add(a); // pushed sideways by another capsule, see POP
+        }
+        if (this.popped.contains(a)) {
+          if (walkable) {
+            this.popped.remove(a);
+          } else {
+            this.pushed++;
+            continue;
+          }
+        }
+        if (!walkable) {
           if (this.off++ == 0) {
             this.firstOff = "step " + this.steps + " at " + p;
           }
@@ -213,9 +246,9 @@ class NavWallEndTest {
   /**
    * A walker next to the wall end walks south along the wall; a row of {@code count} agents standing still, side by
    * side from the wall eastwards, is in its way. Hands every detour it plans (with where it stood) to {@code check}
-   * until it arrives or 15 s have passed, and returns whether it arrived.
+   * until it arrives or {@code seconds} have passed, and returns whether it arrived.
    */
-  private static boolean pastARow(boolean controllers, int count, float rowZ, DetourCheck check) {
+  private static boolean pastARow(boolean controllers, int count, float rowZ, int seconds, DetourCheck check) {
     final var w = new World(controllers);
     final var walker = w.agent(0.75f, -0.25f);
     for (int i = 0; i < count; i++) {
@@ -226,7 +259,7 @@ class NavWallEndTest {
     walker.setDestination(new Vector3f(0.75f, 0f, -6.25f));
     final float rowEnd = 0.75f + 0.6f * (count - 1);
     List<Vector3f> last = List.of();
-    for (int s = 0; s < 900 && !walker.hasArrived(); s++) {
+    for (int s = 0; s < seconds * 60 && !walker.hasArrived(); s++) {
       final var before = new Vector3f(walker.entity().transform().position());
       w.step(List.of(walker));
       final var detour = walker.detour();
@@ -243,43 +276,65 @@ class NavWallEndTest {
     return walker.hasArrived();
   }
 
+  /**
+   * A row of {@code count} agents at z = {@code rowZ} is walked round on the near side of the wall within
+   * {@code seconds}: every detour stays on walkable cells east of the wall and is at most twice as long as the straight
+   * way round the east end of the row.
+   */
+  private static void walkedRound(boolean controllers, int count, float rowZ, int seconds) {
+    final int[] detours = { 0 };
+    final String row = "controller " + controllers + ", row of " + count + " at z " + rowZ;
+    final boolean arrived = pastARow(controllers, count, rowZ, seconds, (grid, from, detour, rowEnd) -> {
+      detours[0]++;
+      final String name = row + ", detour " + detour + " from " + from;
+      assertTrue(walkable(grid, from, detour), name + ": every segment is on walkable cells");
+      for (final var p : detour) {
+        assertTrue(p.x > 0f, name + ": on the near side of the wall");
+      }
+      // straight round the east end of the row (walker and row radius beyond its last agent) to the detour's end
+      final var round = new Vector3f(rowEnd + 0.6f, 0f, rowZ);
+      final var end = detour.get(detour.size() - 1);
+      final float straight = (float) (Math.hypot(round.x - from.x, round.z - from.z)
+          + Math.hypot(end.x - round.x, end.z - round.z));
+      final float len = length(from, detour);
+      assertTrue(len <= 2f * straight, name + ": " + len + " m long, straight round the group " + straight + " m");
+    });
+    assertTrue(detours[0] > 0, row + ": it plans a detour");
+    assertTrue(arrived, row + ": it gets past the row");
+  }
+
   @Test
   void aDetourNextToAWallStaysOnTheWalkableCellsOnTheNearSide() {
     for (final boolean controllers : new boolean[] { false, true }) {
       for (final float rowZ : new float[] { -0.75f, -1.25f, -2.25f }) {
-        final int[] detours = { 0 };
-        final boolean arrived = pastARow(controllers, 6, rowZ, (grid, from, detour, rowEnd) -> {
-          detours[0]++;
-          final String name = "controller " + controllers + ", row at z " + rowZ + ", detour " + detour + " from "
-              + from;
-          assertTrue(walkable(grid, from, detour), name + ": every segment is on walkable cells");
-          for (final var p : detour) {
-            assertTrue(p.x > 0f, name + ": on the near side of the wall");
-          }
-          // straight round the east end of the row (walker and row radius beyond its last agent) to the detour's end
-          final var round = new Vector3f(rowEnd + 0.6f, 0f, rowZ);
-          final var end = detour.get(detour.size() - 1);
-          final float straight = (float) (Math.hypot(round.x - from.x, round.z - from.z)
-              + Math.hypot(end.x - round.x, end.z - round.z));
-          final float len = length(from, detour);
-          assertTrue(len <= 2f * straight, name + ": " + len + " m long, straight round the group " + straight + " m");
-        });
-        assertTrue(detours[0] > 0, "controller " + controllers + ", row at z " + rowZ + ": it plans a detour");
-        assertTrue(arrived, "controller " + controllers + ", row at z " + rowZ + ": it gets past the row");
+        walkedRound(controllers, 6, rowZ, 15);
+      }
+    }
+  }
+
+  @Test
+  void aLongRowFromTheWallIsWalkedRoundOnTheNearSide() {
+    // QA on PR #56: rows of 8 or more (4.8 m and longer) reached out of the detour's search window and the walker
+    // waited in front of them for good
+    for (final boolean controllers : new boolean[] { false, true }) {
+      for (final int count : new int[] { 8, 10, 14 }) {
+        walkedRound(controllers, count, -1.25f, 30);
       }
     }
   }
 
   @Test
   void aDetourDoesNotLeadRoundTheFarSideOfTheWall() {
-    // the row is too long for the detour's search window (QA on PR #38: the detour went round the end of the wall to
-    // the point nearest the rejoin point on the far side, then walked back into the wall)
+    // a row of 16 reaches from the wall to the east edge of the floor: there is no way round on the near side (QA on
+    // PR #38: the detour went round the end of the wall to the point nearest the rejoin point on the far side, then
+    // walked back into the wall)
     for (final boolean controllers : new boolean[] { false, true }) {
-      pastARow(controllers, 8, -1.25f, (grid, from, detour, rowEnd) -> {
+      final boolean arrived = pastARow(controllers, 16, -1.25f, 10, (grid, from, detour, rowEnd) -> {
         for (final var p : detour) {
           assertTrue(p.x > 0f, "controller " + controllers + ": detour " + detour + " stays on the near side");
         }
       });
+      assertFalse(arrived, "controller " + controllers + ": there is no way past the row");
     }
   }
 

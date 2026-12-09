@@ -35,8 +35,10 @@ import engine.physics.CharacterController;
  * lattice finer than the grid's cells (it may then pass a standing agent up to 3 cm inside the two radii; with a
  * character controller it keeps its capsule's skin from theirs instead). Every straight leg of a detour stays on
  * walkable cells, and a detour that cannot reach its path again ends at the nearest point from which the path is in
- * walkable straight sight, never round the far side of a wall. The detour is searched in a window at most 9.6 m
- * across (less with cells under 0.2 m); a longer row of standing agents in its way is not walked round.
+ * walkable straight sight, never round the far side of a wall. The detour is searched in a window round the agent
+ * and the point 3 m along its path where it rejoins it; if the way round is not in it, in wider ones up to 38.4 m
+ * across, centred between those two points (less with grid cells under 0.2 m), so a row of standing agents that
+ * reaches up to about 15 m sideways past the agent is walked round; past a longer one it waits until they move.
  *
  * <p>
  * Agents sent to the same spot gather round it: one that comes within {@link #stopDistance} of the edge of an agent
@@ -419,7 +421,9 @@ public class NavAgent extends Component {
     if (n == 0) {
       return;
     }
-    final boolean found = planner.plan(this.feet, rejoin, this.detour);
+    this.blockerCount = n;
+    this.blockerReach = reach;
+    final boolean found = planner.plan(this.feet, rejoin, this.detour, this.widening);
     if (this.leaving && this.stalled >= this.stuckTime && (strictNow || !(found && planner.reached()))) {
       // shut in by the group it is leaving: plan through those of them that may make room, and ask the ones in reach
       planner.clearBlockers();
@@ -427,7 +431,8 @@ public class NavAgent extends Component {
         final var a = this.neighbours.get(i);
         planner.addBlocker(at[2 * i], at[2 * i + 1], this.radius + a.radius - this.squeeze, mayMakeRoom(a) ? i : -1);
       }
-      if (planner.plan(this.feet, rejoin, this.detour)) {
+      this.blockerReach = reach;
+      if (planner.plan(this.feet, rejoin, this.detour, this.widening)) {
         final float[] way = planner.way(WAY_BEYOND, new float[0]);
         final int points = planner.wayCount;
         for (int i = 0; i < n; i++) {
@@ -444,6 +449,46 @@ public class NavAgent extends Component {
     }
     this.detourNext = 0;
     this.bestDistance = Float.MAX_VALUE;
+  }
+
+  /** Standing agents added to the detour planner from {@link #neighbours} (its first ones), and how far it looked. */
+  private int blockerCount;
+  private float blockerReach;
+  private final List<NavAgent> far = new ArrayList<>();
+  /** Adds the standing agents a wider detour window needs (see {@link #addFarBlockers}). */
+  private final Detour.Widening widening = this::addFarBlockers;
+
+  /**
+   * Adds to the detour planner, as blockers that do not make room, the agents standing on its floor that can reach
+   * into a window whose farthest corner is {@code corner} metres away and that it has not added yet.
+   */
+  private void addFarBlockers(float corner) {
+    // an agent beyond the window's farthest corner by less than the two radii still blocks lattice points in it
+    final float radius = corner + this.radius + this.grid.agents.maxRadius();
+    if (radius <= this.blockerReach) {
+      return;
+    }
+    this.far.clear();
+    this.grid.agents.near(this, this.feet.x, this.feet.z, radius, this.far);
+    final float floor = this.grid.settings().agentHeight;
+    final var p = new Vector3f();
+    outer: for (final var a : this.far) {
+      if (!a.isEnabled() || a.velocity.x != 0f || a.velocity.z != 0f) {
+        continue;
+      }
+      for (int i = 0; i < this.blockerCount; i++) {
+        if (this.neighbours.get(i) == a) {
+          continue outer;
+        }
+      }
+      a.flatPosition(p);
+      final float d = (float) Math.hypot(p.x - this.feet.x, p.z - this.feet.z);
+      if (Math.abs(p.y - this.feet.y) < floor && d >= this.blockerReach && d < radius) {
+        this.detourPlanner.addBlocker(p.x, p.z, this.radius + a.radius - this.squeeze);
+      }
+    }
+    this.far.clear();
+    this.blockerReach = radius;
   }
 
   // ---- making room ------------------------------------------------------------------------------------------------
