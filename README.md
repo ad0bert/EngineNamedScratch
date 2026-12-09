@@ -210,6 +210,32 @@ vertex shader that moves vertices does not move their shadows. The demo has exam
 `demo/src/main/resources/shaders/demo`, and the kits module's `ToonShading`/`ToonPlugin` (cel shading and outlines)
 show shaders shipped in a jar.
 
+### Terrain splatting
+
+`SplatMap.build(field, rules...)` computes how much of up to four layers (sand, grass, rock, snow...) covers each
+`Heightfield` sample by height and slope (`SplatRule`: ranges in metres and degrees, each with a blend width for soft
+edges). Later rules are drawn over earlier ones and what no rule covers goes to the first layer. The result is an
+`ImageData` with one texel per sample whose R, G, B, A are the four weights (summing to 255); texel (c, r) is
+`field.sample(c, r)` at local (c * spacing, r * spacing). There is no built-in splat shader yet: pass the map and the
+layers to your own through `Material.params` (mind the texture limit in docs/design/shaders.md).
+
+```java
+var splat = SplatMap.build(field,
+    SplatRule.height(Float.NEGATIVE_INFINITY, 1f, 0.5f),        // R: sand below 1 m (and wherever nothing else is)
+    SplatRule.height(1f, Float.POSITIVE_INFINITY, 0.5f),        // G: grass above it
+    SplatRule.slope(40f, 90f, 5f));                             // B: rock on slopes over 40 degrees
+material.shader("shaders/splat.frag");
+material.params.set("uSplat", resources.dataTexture("terrain-splat", splat))
+    .set("uColumns", field.columns()).set("uRows", field.rows())
+    .set("uSpacing", field.spacing()).set("uTextureSize", settings.textureSize);
+Terrain.build(scene, resources, field, material, settings, "terrain");
+```
+
+```glsl
+vec2 splatUv = (vUv * uTextureSize / uSpacing + 0.5) / vec2(uColumns, uRows);  // chunk uv -> texel centre
+vec4 w = texture(uSplat, splatUv);                                            // layer weights, sum 1
+```
+
 ### Structuring a game
 
 ```java
@@ -602,7 +628,8 @@ and movement, lag compensation and security, and `docs/design/networking.md` for
 - **Terrain:** a `Heightfield` (from a function, an image or the built-in fractal noise `Heightfield.fbm`) becomes
   chunked `Terrain` entities: smooth-normal meshes in metres-based uvs for tiling textures, coarser levels of detail
   every second and fourth sample with skirts against cracks, and full-detail `MeshCollider`s, so physics, character
-  controllers and navigation walk on it.
+  controllers and navigation walk on it. `SplatMap` turns height and slope rules (`SplatRule`) into an RGBA weight map
+  for up to four texture layers, to blend in a custom terrain shader.
 - **Navigation:** `NavGrid` bakes where an agent of a given radius, height, step and slope can walk from the static
   colliders (up to four floors per cell, so bridges and storeys work), finds paths with A* (no corner cutting) and
   straightens them; regions can be baked again and cells blocked at run time. Walkable floors are labelled into
@@ -712,7 +739,7 @@ How it works:
 | `engine.net.replication` | `ServerReplication` (host) and `ClientReplication` (clients): spawning by type with `Spawner`, `NetworkIdentity`, snapshots of transforms and `NetState`s, interpolation, RPCs (`RpcHandler`); prediction with `InputCommand` (`StandardCommand`, or the game's own with a `CommandCodec`), `CommandSource`/`ActionCommandSource` and a `PredictedMotor` (`CharacterMotor`, or the game's own); `CopyHook`s for copies; `WorldSpace` and `teleported`; `RelevanceFilter`; lag compensation (`raycastAsSeenBy`) |
 | `engine.messaging` | Thread-safe message queues (`send` is immediate, `post` is delivered on the next update) |
 | `engine.physics` | `Rigidbody`, `BoxCollider`, `SphereCollider`, `CapsuleCollider`, `CylinderCollider`, `ConvexHullCollider`, `MeshCollider`, `BallJoint`/`HingeJoint`/`DistanceJoint`, `Narrowphase`, `ShapeTests`, `ConvexTests` (GJK/EPA), `CharacterController`, `ShapeCast`, `PhysicsSystem` (+ ray, shape casts, overlaps, layers) |
-| `engine.terrain` | `Heightfield` (heights, interpolation, normals, noise, images), `Terrain` (chunk meshes, levels, colliders) |
+| `engine.terrain` | `Heightfield` (heights, interpolation, normals, noise, images), `Terrain` (chunk meshes, levels, colliders), `SplatMap`/`SplatRule` (layer weights by height and slope) |
 | `engine.navigation` | `NavGrid` (baked walkable grid, A*, path straightening, blocking, connected regions and `isReachable`), `NavAgent` (path following, local avoidance between agents) |
 | `engine.debug` | `DebugOverlay` (F3 text and frame graph) with `DebugOverlayPlugin`, `Profiler` |
 | `engine.kits.*` (kits module) | `flight`: `FlightCommand`, `FlightMotor`; `wraparound`: `Wraparound`; `toon`: `ToonShading`, `ToonPlugin` (and `shaders/kits/`) |
@@ -767,9 +794,12 @@ or `engine.audio().play(clip, position)` for one-shots. Animation: `entity.add(n
   the step. A `CharacterController` stays upright (it turns only about Y), takes the ground's motion at the point it
   stands on but not its turn, and is seen by bodies as a static collider moved by code, so it pushes them only
   through `mass`, while bodies that run into it meet an immovable wall.
-- Terrain chunks use one material (no splatting of several textures by slope or height) and are generated meshes
-  without resource keys, so scene files leave them out: build the terrain again when loading. Its colliders are
-  triangle meshes (no dedicated heightfield shape), which costs more memory than the heights themselves.
+- Terrain splatting has no built-in shader yet: `SplatMap` computes the weights of up to four layers, but blending
+  their textures needs a custom fragment shader, and `Terrain.build` has no splat option. With the main shader's 15
+  textures, a splat map and its layer textures need more than the 16 units GL 3.3 promises (desktop GPUs have 32).
+  Terrain chunks are generated meshes without resource keys, so scene files leave them out: build the terrain again
+  when loading. Its colliders are triangle meshes (no dedicated heightfield shape), which costs more memory than the
+  heights themselves.
 - Navigation grids are 2.5D: walkable heights are sampled at cell centres (a cell is walkable if its centre is and
   the agent fits there), so narrow gaps smaller than a cell may close, and jumps or drops are not links in the graph.
   Baking is synchronous and costs about a millisecond per 10 cells (1.6 s for the demo's 120 x 120 cells in the CI
