@@ -263,4 +263,40 @@ class NavRegionsTest {
     assertEquals(6.13f, path.get(path.size() - 1).y, 1e-3f);
     assertFalse(grid.findPath(b, a).isEmpty());
   }
+
+  /**
+   * QA round 1 on #47: a diagonal past two lower corner cells. A at 0.0, B at 0.3 diagonally next to it, both corner
+   * cells at -0.1: each corner is within a step of A but not of B. A corner within a step of either end is enough, so
+   * the 0.3 m step up stays possible both ways (master found this path; a both-ends rule lost it).
+   */
+  @Test
+  void aDiagonalPastCornersWithinAStepOfOneEndStaysLinked() {
+    final float[][] tops = { { 0f, -0.1f }, { -0.1f, 0.3f } }; // [x][z]
+    for (int x = 0; x < 2; x++) {
+      for (int z = 0; z < 2; z++) {
+        box(0.25f + 0.5f * x, tops[x][z] - 0.5f, 0.25f + 0.5f * z, 0.25f, 0.5f, 0.25f);
+      }
+    }
+    this.scene.flush();
+    final var grid = NavGrid.bake(this.physics, this.scene, new NavGrid.Settings(), 0f, -2f, 0f, 1f, 3f, 1f);
+    final var a = v(0.25f, 0f, 0.25f);
+    final var b = v(0.75f, 0.3f, 0.75f);
+    assertEquals(0f, grid.floorHeight(a), 1e-3f);
+    assertEquals(-0.1f, grid.floorHeight(v(0.75f, -0.1f, 0.25f)), 1e-3f);
+    assertEquals(-0.1f, grid.floorHeight(v(0.25f, -0.1f, 0.75f)), 1e-3f);
+    assertEquals(0.3f, grid.floorHeight(b), 1e-3f);
+
+    // the only way from A to B is the diagonal: the corners are 0.4 m below B, more than a step
+    assertTrue(grid.isReachable(a, b), "a to b");
+    assertTrue(grid.isReachable(b, a), "b to a");
+    assertStraight(grid.findPath(a, b), a, b);
+    assertStraight(grid.findPath(b, a), b, a);
+  }
+
+  /** The path is the one diagonal step from {@code from} to {@code to}. */
+  private static void assertStraight(List<Vector3f> path, Vector3f from, Vector3f to) {
+    assertEquals(2, path.size(), "one diagonal step: " + path);
+    assertTrue(path.get(0).distance(from) < 1e-3f, "starts at " + from + ": " + path);
+    assertTrue(path.get(1).distance(to) < 1e-3f, "ends at " + to + ": " + path);
+  }
 }

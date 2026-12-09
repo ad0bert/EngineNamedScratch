@@ -19,9 +19,9 @@ import engine.physics.Rigidbody;
  * heights (a floor under a bridge and the bridge itself, the storeys of a building). Baked from the colliders: rays
  * go down every column and stop at each surface; a surface is walkable if it is flat enough and an upright capsule of
  * the agent's size fits on it. A floor is linked to every floor of the cells next to it (diagonals too) that is at
- * most the step height higher or lower; a diagonal link also needs a floor within a step of both ends in each of the
- * two cells it passes by (no cutting corners). Links work both ways: an agent that can step from one floor to another
- * can step back. {@link #findPath} runs A* over these links and straightens the result.
+ * most the step height higher or lower; a diagonal link also needs, in each of the two cells it passes by, a floor
+ * within a step of either end (no cutting corners). Links work both ways: an agent that can step from one floor to
+ * another can step back. {@link #findPath} runs A* over these links and straightens the result.
  *
  * <p>
  * Walkable floors that are connected this way form regions, labelled in one pass over the grid when first needed after
@@ -445,8 +445,10 @@ public class NavGrid {
   /**
    * True if an agent can step from node {@code a} to {@code next}, a floor of the cell next to a's in direction
    * {@code d}: both walkable, their heights at most a step apart and, for a diagonal, both cells it passes by have a
-   * walkable floor within a step of both ends (no cutting corners). The rule is symmetric: a step from a to b is
-   * allowed exactly when the step back is, so A* and the regions see the same links whichever way they are taken.
+   * walkable floor within a step of either end (no cutting corners). Either end, not both: a corner one end can step
+   * onto is enough, so no diagonal that a one-sided check from either end allowed is lost. The rule is symmetric: a
+   * step from a to b is allowed exactly when the step back is, so A* and the regions see the same links whichever way
+   * they are taken.
    */
   private boolean linked(int a, int next, int d) {
     if (!walkable(next)) {
@@ -464,16 +466,16 @@ public class NavGrid {
     final int cell = a / MAX_FLOORS;
     final int cx = cell % this.width;
     final int cz = cell / this.width;
-    return besideBoth(cx + DX[d], cz, ha, hb) && besideBoth(cx, cz + DZ[d], ha, hb);
+    return besideEither(cx + DX[d], cz, ha, hb) && besideEither(cx, cz + DZ[d], ha, hb);
   }
 
-  /** True if cell (cx, cz) has a walkable floor within a step of both heights. */
-  private boolean besideBoth(int cx, int cz, float ha, float hb) {
+  /** True if cell (cx, cz) has a walkable floor within a step of at least one of the two heights. */
+  private boolean besideEither(int cx, int cz, float ha, float hb) {
     final int base = (cz * this.width + cx) * MAX_FLOORS; // a diagonal's corner cells are inside the grid
     final float step = this.settings.stepHeight;
     for (int f = 0; f < MAX_FLOORS; f++) {
       final float h = this.heights[base + f];
-      if (walkable(base + f) && Math.abs(h - ha) <= step && Math.abs(h - hb) <= step) {
+      if (walkable(base + f) && (Math.abs(h - ha) <= step || Math.abs(h - hb) <= step)) {
         return true;
       }
     }
@@ -482,6 +484,8 @@ public class NavGrid {
 
   private static final int[] DX = { 1, -1, 0, 0, 1, 1, -1, -1 };
   private static final int[] DZ = { 0, 0, 1, -1, 1, -1, 1, -1 };
+  /** One direction of each opposite pair (+x, +z, +x+z, +x-z): enough to see every symmetric link once. */
+  private static final int[] FORWARD = { 0, 2, 4, 5 };
 
   // ---- connected regions ------------------------------------------------------------------------------------------
 
@@ -495,7 +499,9 @@ public class NavGrid {
   /**
    * Labels every walkable node with its region: the nodes joined by the links A* follows ({@link #linked}). The links
    * are symmetric, so a region is exactly the set of nodes A* can reach from any of its nodes: never more (a false
-   * "reachable") and never less (a missing path).
+   * "reachable") and never less (a missing path). Because links are symmetric, each pair of neighbouring cells is
+   * looked at once, from one side ({@link #FORWARD}); a cell's floors fill its first slots, so the first empty
+   * slot ends it.
    */
   private void labelRegions() {
     final int n = this.heights.length;
@@ -510,9 +516,9 @@ public class NavGrid {
       if (root[node] < 0) {
         continue;
       }
-      for (int d = 0; d < 8; d++) {
+      for (final int d : FORWARD) {
         final int base = nextCell(node, d);
-        for (int f = 0; base >= 0 && f < MAX_FLOORS; f++) {
+        for (int f = 0; base >= 0 && f < MAX_FLOORS && !Float.isNaN(this.heights[base + f]); f++) {
           if (!linked(node, base + f, d)) {
             continue;
           }
