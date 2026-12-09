@@ -608,7 +608,9 @@ and movement, lag compensation and security, and `docs/design/networking.md` for
   straightens them; regions can be baked again and cells blocked at run time. Walkable floors are labelled into
   connected regions (again once after a rebake or `setBlocked`), so a goal that cannot be reached (a roof without
   stairs, an island) is answered at once instead of by a search over the whole grid, and `isReachable(from, to)`
-  asks that without planning a path, e.g. to skip such targets before `setDestination`. A position with an
+  asks that without planning a path, e.g. to skip such targets before `setDestination`. Steps between floors work
+  both ways (an agent that can step down can step back up), so `isReachable` is true exactly when `findPath` finds
+  a path, in either direction. A position with an
   infinite or NaN coordinate, or far outside the grid, gets the "nothing there" answer at once (empty path, false,
   null, NaN), so a physics body that flew off cannot freeze the game as a target. A `NavAgent` walks its
   entity along the path, through its `CharacterController` if it has one, and plans again when the goal moves or it

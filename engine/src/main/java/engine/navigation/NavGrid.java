@@ -18,8 +18,10 @@ import engine.physics.Rigidbody;
  * Where an agent can walk, as a grid of cells over the XZ plane, each holding up to {@link #MAX_FLOORS} walkable
  * heights (a floor under a bridge and the bridge itself, the storeys of a building). Baked from the colliders: rays
  * go down every column and stop at each surface; a surface is walkable if it is flat enough and an upright capsule of
- * the agent's size fits on it. Two cells next to each other (diagonals too, but not around corners) are connected if
- * their floors differ by at most the step height. {@link #findPath} runs A* over the cells and straightens the result.
+ * the agent's size fits on it. A floor is linked to every floor of the cells next to it (diagonals too) that is at
+ * most the step height higher or lower; a diagonal link also needs a floor within a step of both ends in each of the
+ * two cells it passes by (no cutting corners). Links work both ways: an agent that can step from one floor to another
+ * can step back. {@link #findPath} runs A* over these links and straightens the result.
  *
  * <p>
  * Walkable floors that are connected this way form regions, labelled in one pass over the grid when first needed after
@@ -28,8 +30,8 @@ import engine.physics.Rigidbody;
  *
  * <p>
  * Only static colliders count by default (no rigidbody, or a kinematic one, and no character), so crates and the
- * agents themselves do not punch holes into the grid. Regions can be baked again when the level changes ({@link #rebake}), and cells blocked or freed by game
- * code ({@link #setBlocked}), for doors and the like.
+ * agents themselves do not punch holes into the grid. Regions can be baked again when the level changes
+ * ({@link #rebake}), and cells blocked or freed by game code ({@link #setBlocked}), for doors and the like.
  */
 public class NavGrid {
   /** Walkable floors kept per cell; lower ones beyond this are dropped. */
@@ -197,8 +199,11 @@ public class NavGrid {
    * Blocks or frees the floor nearest to {@code position} in its cell (a door, a fire). The nearest floor is picked
    * whether it is blocked or not, so the call is idempotent: blocking (or freeing) the same position twice changes the
    * same floor once and never reaches another floor of the cell, such as the storey above. Returns true if the cell
-   * has a floor (also when it already had {@code value}), false only when there is no floor in the cell; a position
-   * with an infinite or NaN coordinate, or outside the grid, has none: false, nothing changes.
+   * of the position has a floor (also when it already had {@code value}), false only when there is no floor in the
+   * cell of the position; a position with an infinite or NaN coordinate, or outside the grid, has none: false, nothing
+   * changes.
+   *
+   * @throws NullPointerException if {@code position} is null
    */
   public boolean setBlocked(Vector3f position, boolean value) {
     // blocked floors count too: else a repeated block skips the blocked floor and blocks the next one of the cell
@@ -215,7 +220,8 @@ public class NavGrid {
 
   /**
    * Blocks or frees every floor in the XZ rectangle. An infinite bound reaches the edge of the grid on its side; a NaN
-   * bound changes nothing.
+   * bound changes nothing. The bounds are plain numbers, so there is no null case here; a null position given to
+   * {@link #setBlocked(Vector3f, boolean)} throws {@code NullPointerException}.
    */
   public void setBlocked(float x0, float z0, float x1, float z1, boolean value) {
     if (Float.isNaN(x0) || Float.isNaN(z0) || Float.isNaN(x1) || Float.isNaN(z1)) {
@@ -265,7 +271,9 @@ public class NavGrid {
 
   /**
    * True if an agent could walk from {@code from} to {@code to}: both are moved to the nearest walkable cell within two
-   * cells (as in {@link #findPath}) and lie in the same connected region of walkable floors. Cheap: it never runs A*;
+   * cells (as in {@link #findPath}) and lie in the same connected region of walkable floors. It is true exactly when
+   * {@code findPath(from, to)} returns a path. The links between floors work both ways, so the answer is the same for
+   * both directions: {@code isReachable(from, to) == isReachable(to, from)}. Cheap: it never runs A*;
    * after {@link #rebake} or {@link #setBlocked} the regions are labelled again once (linear in the grid size), on the
    * first query that needs them. Use it to skip goals that cannot be reached, such as a target on a roof without
    * stairs, before handing them to a {@link NavAgent}. False if either point has no walkable floor near it, which
@@ -423,10 +431,53 @@ public class NavGrid {
     return best;
   }
 
-  /** The floor of the cell next door reachable from {@code node} by a step, or -1. */
-  private int neighbour(int node, int dx, int dz) {
+  /**
+   * The cell next to {@code node}'s in direction {@code d} (index into {@link #DX} / {@link #DZ}), as the node index
+   * of its first floor, or -1 if it lies outside the grid.
+   */
+  private int nextCell(int node, int d) {
     final int cell = node / MAX_FLOORS;
-    return nodeAt(cell % this.width + dx, cell / this.width + dz, this.heights[node], this.settings.stepHeight);
+    final int cx = cell % this.width + DX[d];
+    final int cz = cell / this.width + DZ[d];
+    return cx < 0 || cz < 0 || cx >= this.width || cz >= this.depth ? -1 : (cz * this.width + cx) * MAX_FLOORS;
+  }
+
+  /**
+   * True if an agent can step from node {@code a} to {@code next}, a floor of the cell next to a's in direction
+   * {@code d}: both walkable, their heights at most a step apart and, for a diagonal, both cells it passes by have a
+   * walkable floor within a step of both ends (no cutting corners). The rule is symmetric: a step from a to b is
+   * allowed exactly when the step back is, so A* and the regions see the same links whichever way they are taken.
+   */
+  private boolean linked(int a, int next, int d) {
+    if (!walkable(next)) {
+      return false;
+    }
+    final float ha = this.heights[a];
+    final float hb = this.heights[next];
+    final float step = this.settings.stepHeight;
+    if (Math.abs(ha - hb) > step) {
+      return false;
+    }
+    if (d < 4) {
+      return true;
+    }
+    final int cell = a / MAX_FLOORS;
+    final int cx = cell % this.width;
+    final int cz = cell / this.width;
+    return besideBoth(cx + DX[d], cz, ha, hb) && besideBoth(cx, cz + DZ[d], ha, hb);
+  }
+
+  /** True if cell (cx, cz) has a walkable floor within a step of both heights. */
+  private boolean besideBoth(int cx, int cz, float ha, float hb) {
+    final int base = (cz * this.width + cx) * MAX_FLOORS; // a diagonal's corner cells are inside the grid
+    final float step = this.settings.stepHeight;
+    for (int f = 0; f < MAX_FLOORS; f++) {
+      final float h = this.heights[base + f];
+      if (walkable(base + f) && Math.abs(h - ha) <= step && Math.abs(h - hb) <= step) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static final int[] DX = { 1, -1, 0, 0, 1, 1, -1, -1 };
@@ -442,8 +493,9 @@ public class NavGrid {
   }
 
   /**
-   * Labels every walkable node with its region: the nodes linked by the moves A* may make (the same neighbour rule,
-   * no cutting corners), taken in both directions, so a node A* can reach is always in the start's region.
+   * Labels every walkable node with its region: the nodes joined by the links A* follows ({@link #linked}). The links
+   * are symmetric, so a region is exactly the set of nodes A* can reach from any of its nodes: never more (a false
+   * "reachable") and never less (a missing path).
    */
   private void labelRegions() {
     final int n = this.heights.length;
@@ -459,14 +511,16 @@ public class NavGrid {
         continue;
       }
       for (int d = 0; d < 8; d++) {
-        final int next = neighbour(node, DX[d], DZ[d]);
-        if (next < 0 || d >= 4 && (neighbour(node, DX[d], 0) < 0 || neighbour(node, 0, DZ[d]) < 0)) {
-          continue;
-        }
-        final int ra = find(root, node);
-        final int rb = find(root, next);
-        if (ra != rb) {
-          root[Math.max(ra, rb)] = Math.min(ra, rb);
+        final int base = nextCell(node, d);
+        for (int f = 0; base >= 0 && f < MAX_FLOORS; f++) {
+          if (!linked(node, base + f, d)) {
+            continue;
+          }
+          final int ra = find(root, node);
+          final int rb = find(root, base + f);
+          if (ra != rb) {
+            root[Math.max(ra, rb)] = Math.min(ra, rb);
+          }
         }
       }
     }
@@ -507,7 +561,6 @@ public class NavGrid {
     this.parent[start] = -1;
     this.visited[start] = this.search;
     this.open.push(start, heuristic(point(start, p), goalPoint));
-    final float cs = this.settings.cellSize;
     while (!this.open.isEmpty()) {
       final int node = this.open.pop();
       if (node == goal) {
@@ -528,26 +581,31 @@ public class NavGrid {
       this.lastExpanded++;
       point(node, p);
       for (int d = 0; d < 8; d++) {
-        final int next = neighbour(node, DX[d], DZ[d]);
-        if (next < 0 || this.visited[next] == -this.search) {
-          continue;
-        }
-        if (d >= 4 && (neighbour(node, DX[d], 0) < 0 || neighbour(node, 0, DZ[d]) < 0)) {
-          continue; // no cutting corners
-        }
-        point(next, q);
-        final float dy = q.y - p.y;
-        final float step = (d >= 4 ? 1.41421356f : 1f) * cs;
-        final float cost = this.g[node] + (float) Math.sqrt(step * step + dy * dy);
-        if (this.visited[next] != this.search || cost < this.g[next]) {
-          this.visited[next] = this.search;
-          this.g[next] = cost;
-          this.parent[next] = node;
-          this.open.push(next, cost + heuristic(q, goalPoint));
+        final int base = nextCell(node, d);
+        for (int f = 0; base >= 0 && f < MAX_FLOORS; f++) {
+          final int next = base + f;
+          if (this.visited[next] == -this.search || !linked(node, next, d)) {
+            continue;
+          }
+          relax(node, next, d, p, q, goalPoint);
         }
       }
     }
     return null;
+  }
+
+  /** A* step from the closed {@code node} (at {@code p}) to its linked neighbour {@code next}. */
+  private void relax(int node, int next, int d, Vector3f p, Vector3f q, Vector3f goalPoint) {
+    point(next, q);
+    final float dy = q.y - p.y;
+    final float step = (d >= 4 ? 1.41421356f : 1f) * this.settings.cellSize;
+    final float cost = this.g[node] + (float) Math.sqrt(step * step + dy * dy);
+    if (this.visited[next] != this.search || cost < this.g[next]) {
+      this.visited[next] = this.search;
+      this.g[next] = cost;
+      this.parent[next] = node;
+      this.open.push(next, cost + heuristic(q, goalPoint));
+    }
   }
 
   /** Octile distance on the grid, plus the climb: never more than the real cost. */
