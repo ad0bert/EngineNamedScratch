@@ -1,3 +1,13 @@
+Version 0.13.0
+Terrain splat maps and dependable navigation. Contains:
+- Terrain: SplatMap.build(field, rules...) computes up to four texture layer weights (RGBA, summing to 255) per
+  heightfield sample from height and slope rules (SplatRule, soft blend edges), for a terrain shader via
+  Material.params (#48)
+- Navigation: NavGrid.isReachable(from, to) is true exactly when findPath(from, to) finds a path, both ways; steps
+  between floors and diagonals past corners work both ways, so paths over uneven ground may differ slightly (#47)
+- Navigation: avoiding agents stay on walkable cells next to wall ends, no longer cut wall corners, and walk round rows
+  of standing agents up to about 13-15 m long (before: about 4 m) (#39)
+
 Version 0.12.0
 Clear network errors, panel heights and repeatable blocking. Contains:
 - UI: Gui.panelHeight(title) (height as laid out the last frame, -1f before the first) and Gui.panelTitleHeight(),
