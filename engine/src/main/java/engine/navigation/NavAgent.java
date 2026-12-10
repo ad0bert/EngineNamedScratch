@@ -22,17 +22,23 @@ import engine.physics.CharacterController;
  * them: each update it tries directions and speeds around the one to its next waypoint and takes the one that keeps
  * clear of its neighbours (those within {@link #avoidanceRange}) for longest while turning least, sharing the effort
  * with neighbours that avoid too (each takes half). It never steps closer to another agent than the two
- * {@link #radius radii} together, nor onto a cell the grid does not report as walkable. Agents that have arrived, or
- * do not avoid themselves, are still avoided by the others; a disabled agent, or one whose entity left the scene, is
- * not. Neighbours are found through buckets of the grid's agents, not by looking at every agent, and only the ten
- * nearest count. Avoidance is per grid: agents of different grids ignore each other. Agents of any {@link #radius}
- * are found (the search reaches as far as the largest radius on the grid).
+ * {@link #radius radii} together, nor (once it stands on a walkable cell) onto a cell the grid does not report as
+ * walkable, also when no other agent is near; a character controller can still be pushed off by physics. Agents that
+ * have arrived, or do not avoid themselves, are still avoided by the others; a disabled agent, or one whose entity
+ * left the scene, is not. Neighbours are found through buckets of the grid's agents, not by looking at every agent,
+ * and only the ten nearest count. Avoidance is per grid: agents of different grids ignore each other. Agents of any
+ * {@link #radius} are found (the search reaches as far as the largest radius on the grid).
  *
  * <p>
  * Standing still costs it more the longer it waits, so it turns away from agents that stand still themselves instead
  * of waiting for them. If it still makes no progress among standing agents it plans a short detour round them on a
  * lattice finer than the grid's cells (it may then pass a standing agent up to 3 cm inside the two radii; with a
- * character controller it keeps its capsule's skin from theirs instead).
+ * character controller it keeps its capsule's skin from theirs instead). Every straight leg of a detour stays on
+ * walkable cells, and a detour that cannot reach its path again ends at the nearest point from which the path is in
+ * walkable straight sight, never round the far side of a wall. The detour is searched in a window round the agent
+ * and the point 3 m along its path where it rejoins it; if the way round is not in it, in wider ones up to 38.4 m
+ * across, centred between those two points (less with grid cells under 0.2 m), so a row of standing agents that
+ * reaches up to about 15 m sideways past the agent is walked round; past a longer one it waits until they move.
  *
  * <p>
  * Agents sent to the same spot gather round it: one that comes within {@link #stopDistance} of the edge of an agent
@@ -192,6 +198,11 @@ public class NavAgent extends Component {
   /** The planned waypoints (the last is the destination); empty before planning or when there is no way. */
   public List<Vector3f> path() {
     return this.path;
+  }
+
+  /** The detour it follows round standing agents (its remaining turning points), for tests; empty when none. */
+  List<Vector3f> detour() {
+    return this.detour.subList(Math.min(this.detourNext, this.detour.size()), this.detour.size());
   }
 
   /** Waypoints already passed. */
@@ -410,7 +421,9 @@ public class NavAgent extends Component {
     if (n == 0) {
       return;
     }
-    final boolean found = planner.plan(this.feet, rejoin, this.detour);
+    this.blockerCount = n;
+    this.blockerReach = reach;
+    final boolean found = planner.plan(this.feet, rejoin, this.detour, this.widening);
     if (this.leaving && this.stalled >= this.stuckTime && (strictNow || !(found && planner.reached()))) {
       // shut in by the group it is leaving: plan through those of them that may make room, and ask the ones in reach
       planner.clearBlockers();
@@ -418,7 +431,8 @@ public class NavAgent extends Component {
         final var a = this.neighbours.get(i);
         planner.addBlocker(at[2 * i], at[2 * i + 1], this.radius + a.radius - this.squeeze, mayMakeRoom(a) ? i : -1);
       }
-      if (planner.plan(this.feet, rejoin, this.detour)) {
+      this.blockerReach = reach;
+      if (planner.plan(this.feet, rejoin, this.detour, this.widening)) {
         final float[] way = planner.way(WAY_BEYOND, new float[0]);
         final int points = planner.wayCount;
         for (int i = 0; i < n; i++) {
@@ -435,6 +449,46 @@ public class NavAgent extends Component {
     }
     this.detourNext = 0;
     this.bestDistance = Float.MAX_VALUE;
+  }
+
+  /** Standing agents added to the detour planner from {@link #neighbours} (its first ones), and how far it looked. */
+  private int blockerCount;
+  private float blockerReach;
+  private final List<NavAgent> far = new ArrayList<>();
+  /** Adds the standing agents a wider detour window needs (see {@link #addFarBlockers}). */
+  private final Detour.Widening widening = this::addFarBlockers;
+
+  /**
+   * Adds to the detour planner, as blockers that do not make room, the agents standing on its floor that can reach
+   * into a window whose farthest corner is {@code corner} metres away and that it has not added yet.
+   */
+  private void addFarBlockers(float corner) {
+    // an agent beyond the window's farthest corner by less than the two radii still blocks lattice points in it
+    final float radius = corner + this.radius + this.grid.agents.maxRadius();
+    if (radius <= this.blockerReach) {
+      return;
+    }
+    this.far.clear();
+    this.grid.agents.near(this, this.feet.x, this.feet.z, radius, this.far);
+    final float floor = this.grid.settings().agentHeight;
+    final var p = new Vector3f();
+    outer: for (final var a : this.far) {
+      if (!a.isEnabled() || a.velocity.x != 0f || a.velocity.z != 0f) {
+        continue;
+      }
+      for (int i = 0; i < this.blockerCount; i++) {
+        if (this.neighbours.get(i) == a) {
+          continue outer;
+        }
+      }
+      a.flatPosition(p);
+      final float d = (float) Math.hypot(p.x - this.feet.x, p.z - this.feet.z);
+      if (Math.abs(p.y - this.feet.y) < floor && d >= this.blockerReach && d < radius) {
+        this.detourPlanner.addBlocker(p.x, p.z, this.radius + a.radius - this.squeeze);
+      }
+    }
+    this.far.clear();
+    this.blockerReach = radius;
   }
 
   // ---- making room ------------------------------------------------------------------------------------------------
@@ -752,8 +806,10 @@ public class NavAgent extends Component {
         this.neighbours.set(n++, a);
       }
     }
-    if (n == 0) {
-      return;
+    final boolean onGrid = this.grid.isWalkable(this.feet);
+    if (n == 0 && (!onGrid || this.grid.isWalkable(this.probe.set(this.feet.x + this.move.x * time, this.feet.y,
+        this.feet.z + this.move.z * time)))) {
+      return; // nobody near and the step stays on the walkable cells
     }
     if (n > MAX_NEIGHBOURS) { // the nearest ones: move them to the front
       for (int i = 0; i < MAX_NEIGHBOURS; i++) {
@@ -779,7 +835,6 @@ public class NavAgent extends Component {
     final float pz = this.move.z;
     final float dirX = px / this.speed;
     final float dirZ = pz / this.speed;
-    final boolean onGrid = this.grid.isWalkable(this.feet);
     float bestCost = Float.MAX_VALUE;
     float bestX = 0f;
     float bestZ = 0f;
