@@ -2,6 +2,7 @@ package engine.navigation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.joml.Vector3f;
@@ -115,5 +116,14 @@ class NavSetBlockedTest {
     assertTrue(grid.setBlocked(v(-8f, 0f, 8f), false)); // freeing a free floor changes nothing either
     assertFalse(grid.findPath(from, to).isEmpty());
     assertEquals(relabels, grid.relabelCount);
+  }
+
+  @Test
+  void aNullPositionThrowsAsDocumented() {
+    final var grid = twoFloors();
+    final int before = grid.walkableCount();
+    assertThrows(NullPointerException.class, () -> grid.setBlocked(null, true));
+    assertThrows(NullPointerException.class, () -> grid.setBlocked(null, false));
+    assertEquals(before, grid.walkableCount());
   }
 }
