@@ -1,16 +1,21 @@
 package engine.terrain;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.joml.Vector3f;
 
 import engine.ecs.Entity;
 import engine.ecs.Scene;
 import engine.physics.MeshCollider;
+import engine.render.GpuTexture;
 import engine.render.Material;
 import engine.render.MeshData;
 import engine.render.MeshRenderer;
+import engine.render.TextureOptions;
 import engine.resources.ResourceManager;
 
 /**
@@ -20,8 +25,67 @@ import engine.resources.ResourceManager;
  * down from their edges) that hide the cracks where chunks of different detail meet. Normals are smooth (from the
  * heights around each sample); uvs are in metres divided by {@link Settings#textureSize}, so a tiling texture
  * repeats evenly.
+ *
+ * <p>
+ * <b>Splatting.</b> With {@link Settings#splat} set, the terrain is drawn with the built-in splat shader
+ * ({@value #SPLAT_SHADER}): up to four layer textures (grass, rock, sand, snow...), each tiled every
+ * {@link Settings#textureSize} metres, blended by the weights a {@link SplatMap} computes from the layers' rules:
+ *
+ * <pre>{@code
+ * var settings = new Terrain.Settings();
+ * settings.splat = new Terrain.Splat()
+ *     .layer(resources.texture("textures/grass.png"), SplatRule.everywhere())     // the base ground
+ *     .layer(resources.texture("textures/rock.png"), SplatRule.slope(35f, 90f, 10f)); // over it on steep slopes
+ * Terrain.build(scene, resources, field, new Material(), settings, "terrain");
+ * }</pre>
  */
 public final class Terrain {
+  /** The resource path of the built-in splat fragment shader that {@link Settings#splat} draws with. */
+  public static final String SPLAT_SHADER = "shaders/terrain_splat.frag";
+  /** The splat shader's sampler of the splat map ({@link SplatMap}: R, G, B, A = weights of layers 1 to 4). */
+  public static final String SPLAT_MAP_PARAM = "uSplat";
+  /** The splat shader's samplers of the four layer textures, in layer order. */
+  public static final List<String> SPLAT_LAYER_PARAMS = List.of("uLayer0", "uLayer1", "uLayer2", "uLayer3");
+
+  private static final AtomicInteger SPLAT_MAPS = new AtomicInteger();
+
+  /**
+   * Up to {@value SplatMap#MAX_LAYERS} textured layers for {@link Settings#splat}: each layer's texture (a tiling
+   * colour texture) and the {@link SplatRule} that says where it covers the ground. Layers are in order: later ones
+   * are drawn over earlier ones, and the first one takes whatever no rule covers (see {@link SplatMap}).
+   */
+  public static final class Splat {
+    private final List<GpuTexture> textures = new ArrayList<>();
+    private final List<SplatRule> rules = new ArrayList<>();
+
+    /**
+     * Adds a layer.
+     *
+     * @throws NullPointerException if {@code texture} or {@code rule} is null
+     * @throws IllegalStateException if there are already {@value SplatMap#MAX_LAYERS} layers
+     */
+    public Splat layer(GpuTexture texture, SplatRule rule) {
+      Objects.requireNonNull(texture, "texture");
+      Objects.requireNonNull(rule, "rule");
+      if (this.textures.size() >= SplatMap.MAX_LAYERS) {
+        throw new IllegalStateException("a terrain has at most " + SplatMap.MAX_LAYERS + " splat layers");
+      }
+      this.textures.add(texture);
+      this.rules.add(rule);
+      return this;
+    }
+
+    /** The layers' textures, in layer order (read-only). */
+    public List<GpuTexture> textures() {
+      return Collections.unmodifiableList(this.textures);
+    }
+
+    /** The layers' rules, in layer order (read-only). */
+    public List<SplatRule> rules() {
+      return Collections.unmodifiableList(this.rules);
+    }
+  }
+
   /** How the terrain is cut and detailed. */
   public static final class Settings {
     /** Cells along each side of a chunk; a multiple of {@code 2^(levels - 1)}. */
@@ -38,6 +102,11 @@ public final class Terrain {
     public boolean colliders = true;
     /** Chunks are static geometry (culled through the grid). */
     public boolean staticGeometry = true;
+    /**
+     * Layers to blend with the built-in splat shader, or null (the default) to draw the material as it is. See
+     * {@link Terrain#build}.
+     */
+    public Splat splat;
   }
 
   private Terrain() {
@@ -46,12 +115,27 @@ public final class Terrain {
   /**
    * Adds the terrain to the scene: a root entity named {@code name} (move it to place the terrain) with one child per
    * chunk. The meshes are uploaded through {@code resources}, which owns (and disposes) them.
+   *
+   * <p>
+   * With {@link Settings#splat} set, {@code material} is set up for splatting before it is used: its
+   * {@link Material#fragmentShader} becomes {@link #SPLAT_SHADER}, and its {@link Material#params} get the splat map
+   * ({@link #SPLAT_MAP_PARAM}, computed by {@link SplatMap#build(Heightfield, List)} from the layers' rules and
+   * uploaded through {@code resources} as {@link TextureOptions#DATA_CLAMPED}), the layer textures
+   * ({@link #SPLAT_LAYER_PARAMS}; the white texture for unused ones) and {@code uTextureSize}, {@code uSpacing},
+   * {@code uColumns}, {@code uRows}. The material's colour tints the layers and its lighting model and parameters
+   * (specular, shininess, pbr, metallic, roughness, reflectance, ambient, emissive) apply; its texture and maps are not
+   * used. Every chunk shares the material.
+   *
+   * @throws IllegalArgumentException if {@code chunkCells} does not fit {@code levels}, or {@code splat} has no layers
    */
   public static Entity build(Scene scene, ResourceManager resources, Heightfield field, Material material,
       Settings settings, String name) {
     final int step = 1 << Math.max(0, settings.levels - 1);
     if (settings.chunkCells <= 0 || settings.chunkCells % step != 0) {
       throw new IllegalArgumentException("chunkCells must be a positive multiple of " + step);
+    }
+    if (settings.splat != null) {
+      applySplat(resources, field, material, settings, name);
     }
     final var root = new Entity(name);
     scene.add(root);
@@ -83,6 +167,24 @@ public final class Terrain {
       }
     }
     return root;
+  }
+
+  private static void applySplat(ResourceManager resources, Heightfield field, Material material, Settings settings,
+      String name) {
+    final var splat = settings.splat;
+    if (splat.textures.isEmpty()) {
+      throw new IllegalArgumentException("Terrain.Settings.splat has no layers");
+    }
+    final var map = SplatMap.build(field, splat.rules);
+    final var key = "gen:terrain-splat-" + SPLAT_MAPS.incrementAndGet() + "-" + name;
+    material.fragmentShader = SPLAT_SHADER;
+    material.params.set(SPLAT_MAP_PARAM, resources.texture(key, map, TextureOptions.DATA_CLAMPED));
+    for (int i = 0; i < SplatMap.MAX_LAYERS; i++) {
+      material.params.set(SPLAT_LAYER_PARAMS.get(i), i < splat.textures.size() ? splat.textures.get(i)
+          : resources.white());
+    }
+    material.params.set("uTextureSize", settings.textureSize).set("uSpacing", field.spacing())
+        .set("uColumns", field.columns()).set("uRows", field.rows());
   }
 
   /**

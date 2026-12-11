@@ -82,6 +82,28 @@ final class ProceduralTextures {
 
   /** A soft bumpy normal map (three octaves of value noise) for ground-like surfaces. */
   static ImageData bumps(int size, float strength, long seed) {
+    return NormalMaps.fromHeights(noise(size, seed), size, size, strength);
+  }
+
+  /**
+   * A tiling ground colour (grass, rock...): {@code r, g, b} varied by value noise, darker and lighter by up to
+   * {@code variation} (0..1).
+   */
+  static ImageData ground(int size, int r, int g, int b, float variation, long seed) {
+    final float[] n = noise(size, seed);
+    final byte[] rgba = new byte[size * size * 4];
+    for (int i = 0; i < n.length; i++) {
+      final float shade = 1f + (n[i] - 0.5f) * 2f * variation;
+      rgba[i * 4] = (byte) clamp255(r * shade);
+      rgba[i * 4 + 1] = (byte) clamp255(g * shade);
+      rgba[i * 4 + 2] = (byte) clamp255(b * shade);
+      rgba[i * 4 + 3] = (byte) 255;
+    }
+    return new ImageData(size, size, rgba);
+  }
+
+  /** Three octaves of tiling value noise, 0..1. */
+  private static float[] noise(int size, long seed) {
     final float[] heights = new float[size * size];
     final var rnd = new Random(seed);
     float amplitude = 1f;
@@ -112,7 +134,7 @@ final class ProceduralTextures {
     for (int i = 0; i < heights.length; i++) {
       heights[i] /= total;
     }
-    return NormalMaps.fromHeights(heights, size, size, strength);
+    return heights;
   }
 
   /**

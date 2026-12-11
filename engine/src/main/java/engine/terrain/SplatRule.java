@@ -8,7 +8,10 @@ package engine.terrain;
  * <p>
  * The coverage at a sample is the product of its height and slope coverage. Each is 1 inside the range and 0 outside,
  * and changes linearly over a band of the blend width centred on each limit (so at the limit itself it is 0.5). A
- * blend width of 0 is a hard edge: the lower limit is inside the range, the upper one outside.
+ * blend width of 0 is a hard edge: the lower limit is inside the range, the upper one outside. A blend wider than the
+ * range itself never reaches full coverage: the two bands overlap, so even the middle of the range is covered less
+ * than 1 (a range of 1 m with a blend of 4 m covers its middle only 0.625). A NaN height or slope is outside every
+ * range (coverage 0), so in a {@link SplatMap} such a sample goes to the first layer.
  *
  * <pre>{@code
  * SplatRule.height(Float.NEGATIVE_INFINITY, 1f, 0.5f)          // sand below 1 m
@@ -22,23 +25,35 @@ package engine.terrain;
  * @param minSlope least slope covered, degrees
  * @param maxSlope steepest slope covered, degrees
  * @param slopeBlend width of the soft band round each slope limit, degrees (0: hard edge)
- * @throws IllegalArgumentException if a value is NaN, a blend width is negative or infinite, or a minimum is above its
- *           maximum (the message names the value)
  */
 public record SplatRule(float minHeight, float maxHeight, float heightBlend, float minSlope, float maxSlope,
     float slopeBlend) {
 
+  /**
+   * Checks the ranges.
+   *
+   * @throws IllegalArgumentException if a value is NaN, a blend width is negative or infinite, or a minimum is above
+   *           its maximum (the message names the value)
+   */
   public SplatRule {
     range("height", minHeight, maxHeight, heightBlend);
     range("slope", minSlope, maxSlope, slopeBlend);
   }
 
-  /** A rule by height alone ({@code min..max} metres, any slope). */
+  /**
+   * A rule by height alone ({@code min..max} metres, any slope).
+   *
+   * @throws IllegalArgumentException if a value is NaN, {@code blend} is negative or infinite, or {@code min > max}
+   */
   public static SplatRule height(float min, float max, float blend) {
     return new SplatRule(min, max, blend, Float.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY, 0f);
   }
 
-  /** A rule by slope alone ({@code min..max} degrees, any height). */
+  /**
+   * A rule by slope alone ({@code min..max} degrees, any height).
+   *
+   * @throws IllegalArgumentException if a value is NaN, {@code blend} is negative or infinite, or {@code min > max}
+   */
   public static SplatRule slope(float min, float max, float blend) {
     return new SplatRule(Float.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY, 0f, min, max, blend);
   }
@@ -49,12 +64,20 @@ public record SplatRule(float minHeight, float maxHeight, float heightBlend, flo
         Float.POSITIVE_INFINITY, 0f);
   }
 
-  /** This rule with the height range replaced. */
+  /**
+   * This rule with the height range replaced.
+   *
+   * @throws IllegalArgumentException if a value is NaN, {@code blend} is negative or infinite, or {@code min > max}
+   */
   public SplatRule withHeight(float min, float max, float blend) {
     return new SplatRule(min, max, blend, this.minSlope, this.maxSlope, this.slopeBlend);
   }
 
-  /** This rule with the slope range replaced. */
+  /**
+   * This rule with the slope range replaced.
+   *
+   * @throws IllegalArgumentException if a value is NaN, {@code blend} is negative or infinite, or {@code min > max}
+   */
   public SplatRule withSlope(float min, float max, float blend) {
     return new SplatRule(this.minHeight, this.maxHeight, this.heightBlend, min, max, blend);
   }

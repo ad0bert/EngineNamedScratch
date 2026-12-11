@@ -11,13 +11,15 @@ import engine.render.ImageData;
 /**
  * Computes how much of each of up to four terrain layers covers each sample of a {@link Heightfield}, by height and
  * slope ({@link SplatRule}), packed into an RGBA image: R, G, B and A are the weights of layers 1 to 4, 0..255, and
- * add up to 255 in every texel. A shader blends the layers' textures with them (pass the image as a data texture in
- * {@code Material.params}).
+ * add up to 255 in every texel. {@link Terrain.Settings#splat} computes it and blends the layers' textures with the
+ * built-in splat shader; a shader of your own can use it too (pass the image as a texture made with
+ * {@link engine.render.TextureOptions#DATA_CLAMPED} in {@code Material.params}).
  *
  * <p>
  * <b>Weights.</b> Rules are applied in order, each drawn over the ones before it: layer {@code i} gets its coverage
  * times what the later layers leave uncovered ({@code w[i] = cover[i] * (1 - cover[i+1]) * ... * (1 - cover[n])}),
- * and whatever no rule covers goes to the <b>first layer</b>. So put the base ground (sand, grass) first and what
+ * and whatever no rule covers goes to the <b>first layer</b> (also a sample with a NaN height, which no rule
+ * covers). So put the base ground (sand, grass) first and what
  * should win where it applies (rock on steep slopes, snow on peaks) last. Layers without a rule get 0.
  *
  * <p>

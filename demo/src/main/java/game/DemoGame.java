@@ -68,6 +68,7 @@ import engine.render.UiCanvas;
 import engine.resources.HdrLoader;
 import engine.serialization.Prefab;
 import engine.terrain.Heightfield;
+import engine.terrain.SplatRule;
 import engine.terrain.Terrain;
 import engine.serialization.SceneSerializer;
 import engine.ui.Gui;
@@ -202,11 +203,16 @@ public class DemoGame implements Game {
       final float noise = Heightfield.fbm(x, z, 0.03f, 5, 11L);
       return Math.min(1f, rise / 12f) * (0.18f * rise * (0.7f + 0.3f * noise) + 3f * noise);
     });
-    final var hillMaterial = new Material().color(0.33f, 0.5f, 0.27f, 1f);
+    // drawn with the built-in splat shader: grass, and rock where the slope is over about 20 degrees
+    final var hillMaterial = new Material();
     hillMaterial.specular = 0f;
-    hillMaterial.normalMap = grass.normalMap;
-    hillMaterial.normalScale = 0.8f;
-    Terrain.build(scene, res, hills, hillMaterial, new Terrain.Settings(), "hills").transform().position()
+    final var hillSettings = new Terrain.Settings();
+    hillSettings.splat = new Terrain.Splat()
+        .layer(res.texture("gen:hill-grass", ProceduralTextures.ground(128, 84, 128, 69, 0.25f, 21L)),
+            SplatRule.everywhere())
+        .layer(res.texture("gen:hill-rock", ProceduralTextures.ground(128, 120, 112, 104, 0.35f, 22L)),
+            SplatRule.slope(20f, 90f, 8f));
+    Terrain.build(scene, res, hills, hillMaterial, hillSettings, "hills").transform().position()
         .set(-60f, -1f, -100f);
 
     final var groundBody = new Entity("ground-collider");

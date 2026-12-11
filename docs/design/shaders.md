@@ -55,5 +55,8 @@ the failures so a fixed file is tried again.
 - Shadow and depth passes use the engine's shaders: a vertex shader that moves vertices does not move their shadows,
   and a fragment shader that discards does not cut holes in shadows (use `alphaCutoff` for that).
 - The main fragment shader already samples 15 textures; GL 3.3 only promises 16 per stage, so a custom shader with
-  more than one texture of its own needs hardware with more (desktop GPUs have 32).
+  more than one texture of its own needs hardware with more (desktop GPUs have 32). A shader that includes only
+  `lib/lighting.glsl` (and builds its `Surface` from `defaultSurface()`) samples 9 engine textures and has room for 7
+  of its own; the built-in terrain splat shader (`shaders/terrain_splat.frag`, a splat map and four layers) works
+  that way. Unit numbers from 16 up are fine: GL 3.3 promises 48 combined units, the limit is per stage.
 - Every distinct shader pair is a program switch per frame and pass; fine for a handful of effects.
