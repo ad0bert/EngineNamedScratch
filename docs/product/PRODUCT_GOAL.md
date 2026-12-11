@@ -17,7 +17,8 @@ Linux.
 ## Current focus (next releases)
 - [ ] Close the most painful "Known limitations" in README.md, in this order:
   1. Terrain splatting: a built-in splat shader and a `Terrain.build` option (#57).
-  2. Heightfield colliders for terrain (instead of triangle meshes).
+  2. Heightfield colliders for terrain (instead of triangle meshes): the collider (#66), then navigation baking and
+     `Terrain.build` using it.
   3. Navigation avoidance edge cases next to walls: agents re-planning away from detours round short walls
      (#58), then character controller capsules popping onto each other and wall tops (#59).
   Done: nav agents avoiding each other and UI text wrapping (v0.11.0); splat weights by height and slope (#48),
