@@ -30,6 +30,14 @@ public interface RenderBackend {
   }
 
   /**
+   * A texture stored and sampled as {@code options} say (colour or data, repeating or clamped, with or without
+   * mipmaps). The default implementation honours only {@link TextureOptions#srgb()}; the OpenGL backend honours all.
+   */
+  default GpuTexture createTexture(ImageData image, TextureOptions options) {
+    return createTexture(image, options.srgb());
+  }
+
+  /**
    * Replaces a texture's pixels in place (hot reloading): everything that uses the handle shows the new image. Keeps
    * whether it is a colour or a data texture.
    */
