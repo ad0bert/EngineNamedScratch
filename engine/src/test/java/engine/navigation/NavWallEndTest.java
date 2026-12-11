@@ -6,11 +6,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.Set;
 
 import org.joml.Vector3f;
 import org.junit.jupiter.api.Test;
@@ -33,14 +31,6 @@ class NavWallEndTest {
   /** Height of a capsule's origin above the floor when it stands on it (half height + radius + a little). */
   private static final float STANDING = 0.6f + 0.3f + 0.01f;
   /** Where groups gather: next to the end of the wall, beside it, round its end and further along it. */
-  /**
-   * Farthest a capsule moves sideways in one step by walking, in metres (3 m/s at 60 Hz is 0.05 m; this leaves room
-   * for the controller's own corrections). Physics can pop two capsules that overlap apart by much more (QA on PR #56
-   * saw 0.53 m in one step), which can put a capsule off the walkable cells whatever navigation does: that is the
-   * capsule pop the ticket leaves out of scope, so from such a jump until the agent is back on a walkable cell it is
-   * not counted as off. Without a controller there is no physics and every step counts.
-   */
-  private static final float POP = 0.2f;
   private static final Vector3f[] GOALS = { new Vector3f(0.75f, 0f, -0.75f), new Vector3f(0.75f, 0f, -0.25f),
       new Vector3f(-0.75f, 0f, -0.75f), new Vector3f(0.75f, 0f, -2.25f) };
 
@@ -57,17 +47,15 @@ class NavWallEndTest {
     /** Agent-steps off the walkable cells, and the first of them. */
     int off;
     String firstOff;
-    /** Agent-steps with a capsule lifted off the floor (onto another capsule or the wall: physics, not navigation). */
-    int lifted;
     /**
-     * Agent-steps of capsules that physics pushed sideways (see {@link #POP}) and that are not back on the walkable
-     * cells yet; not counted as off.
+     * Agent-steps on which a capsule's bottom was more than its step height + 0.05 m above the floor or it moved more
+     * than speed * dt + 0.05 m sideways (popped onto or away from another capsule or the wall, #59), and the first.
      */
-    int pushed;
+    int pops;
+    String firstPop;
     int steps;
-    /** Where each watched agent stood after the last step, and the capsules pushed off and not back yet. */
+    /** Where each watched agent stood after the last step. */
     private final Map<NavAgent, Vector3f> last = new HashMap<>();
-    private final Set<NavAgent> popped = new HashSet<>();
 
     World(boolean controllers) {
       this.controllers = controllers;
@@ -111,23 +99,14 @@ class NavWallEndTest {
       for (final var a : watched) {
         final var p = a.entity().transform().position();
         final var before = this.last.put(a, new Vector3f(p));
-        if (Math.abs(p.y - (this.controllers ? STANDING : 0f)) > 0.3f) {
-          this.lifted++;
-          continue;
-        }
-        final boolean walkable = this.grid.isWalkable(probe.set(p.x, 0f, p.z));
-        if (this.controllers && before != null && Math.hypot(p.x - before.x, p.z - before.z) > POP) {
-          this.popped.add(a); // pushed sideways by another capsule, see POP
-        }
-        if (this.popped.contains(a)) {
-          if (walkable) {
-            this.popped.remove(a);
-          } else {
-            this.pushed++;
-            continue;
+        final var body = a.entity().findOrNull(CharacterController.class);
+        if (body != null && (p.y - STANDING > body.stepHeight + 0.05f || before != null
+            && Math.hypot(p.x - before.x, p.z - before.z) > a.speed * DT + 0.05f)) {
+          if (this.pops++ == 0) {
+            this.firstPop = "step " + this.steps + " from " + before + " to " + p;
           }
         }
-        if (!walkable) {
+        if (!this.grid.isWalkable(probe.set(p.x, 0f, p.z))) {
           if (this.off++ == 0) {
             this.firstOff = "step " + this.steps + " at " + p;
           }
@@ -190,9 +169,8 @@ class NavWallEndTest {
         }
       }
     }
-    if (!controllers) {
-      assertTrue(group.stream().allMatch(NavAgent::hasArrived), name + ": all got out");
-    }
+    assertTrue(group.stream().allMatch(NavAgent::hasArrived), name + ": all got out");
+    assertTrue(w.pops == 0, name + ": " + w.pops + " capsule pops, first " + w.firstPop);
     assertTrue(w.off == 0, name + ": " + w.off + " agent-steps off the walkable cells, first " + w.firstOff);
     return w;
   }
@@ -272,6 +250,7 @@ class NavWallEndTest {
       }
       assertTrue(walker.entity().transform().position().x > 0f, "the walker stays east of the wall");
     }
+    assertTrue(w.pops == 0, w.pops + " capsule pops, first " + w.firstPop);
     assertTrue(w.off == 0, w.off + " steps off the walkable cells, first " + w.firstOff);
     return walker.hasArrived();
   }
