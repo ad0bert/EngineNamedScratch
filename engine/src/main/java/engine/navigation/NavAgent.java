@@ -38,7 +38,11 @@ import engine.physics.CharacterController;
  * walkable straight sight, never round the far side of a wall. The detour is searched in a window round the agent
  * and the point 3 m along its path where it rejoins it; if the way round is not in it, in wider ones up to 38.4 m
  * across, centred between those two points (less with grid cells under 0.2 m), so a row of standing agents that
- * reaches up to about 15 m sideways past the agent is walked round; past a longer one it waits until they move.
+ * reaches up to about 18 m sideways past the agent is walked round, also when the shorter way round leads away from
+ * the destination first (round the other end of a short wall): it keeps to a way while it gets along it. Past a
+ * longer row it waits until they move (at the point nearest its way that it found). While the wider windows find no
+ * way round it searches them again only after 2, then 4, then every 8 times {@link #stuckTime} (the first window,
+ * which finds a gap that opens next to it, every time), so agents waiting behind a row stay cheap.
  *
  * <p>
  * Agents sent to the same spot gather round it: one that comes within {@link #stopDistance} of the edge of an agent
@@ -49,14 +53,15 @@ import engine.physics.CharacterController;
  *
  * <p>
  * An agent leaving such a group (it arrived there and was given a new destination) can be shut in by the others. Once
- * it has got no closer to its destination for {@link #stuckTime} seconds (and every half of that while this lasts) it
- * plans again, with a detour that does not squeeze, and asks the agents of that group that it touches (or is within
- * 0.15 m of) on its way out to make room. One that has arrived there, has no destination and avoids others steps aside:
- * as little as clears the leaver's way (at most the leaver's diameter + 0.1 m), at most at its {@link #speed}, never
- * closer to another agent than the two radii nor off the walkable cells. If it has no room it can ask the agents of the
- * group behind it in turn (one more level). It stays arrived ({@link #hasArrived()} stays true, {@link
- * #hasDestination()} false), plans no path and stays where it stepped to. A group never moves for newcomers or agents
- * passing by, and an agent without {@link #avoidOthers} never makes room.
+ * it has got neither closer to its destination nor along its way (by a quarter of what it walks in {@link #stuckTime})
+ * for {@link #stuckTime} seconds (and every half of that while this lasts) it plans again, with a detour that does
+ * not squeeze, and asks the agents of that group that it touches (or is within 0.15 m of) on its way out to make room.
+ * One that has arrived there, has no destination and avoids others steps aside: as little as clears the leaver's way
+ * (at most the leaver's diameter + 0.1 m), at most at its {@link #speed}, never closer to another agent than the two
+ * radii nor off the walkable cells. If it has no room it can ask the agents of the group behind it in turn (one more
+ * level). It stays arrived ({@link #hasArrived()} stays true, {@link #hasDestination()} false), plans no path and stays
+ * where it stepped to. A group never moves for newcomers or agents passing by, and an agent without
+ * {@link #avoidOthers} never makes room.
  *
  * <p>
  * Positions are those of the entity's origin; {@link #footOffset} is how far its feet are below it (for a character
@@ -100,13 +105,24 @@ public class NavAgent extends Component {
   private float sinceRepath;
   private float sinceProgress;
   private float bestDistance = Float.MAX_VALUE;
-  /** Seconds since it last got closer to its destination than it had been (see {@link #closest}). */
+  /**
+   * Seconds since it last got closer to its destination than it had been (see {@link #closest}), or a good bit further
+   * along the way it follows (see {@link #wayClosest}), which may first lead away from the destination.
+   */
   private float stalled;
   /** Value of {@link #stalled} at which the watchdog next makes it plan again (see {@link #update}). */
   private float watchdog;
   /** The next detour must fit without {@link #SQUEEZE} and may ask for room whatever it finds (set by the watchdog). */
   private boolean strict;
   private float closest = Float.MAX_VALUE;
+  /** The shortest way left (see {@link #wayLeft}) since the way was planned. */
+  private float wayClosest = Float.MAX_VALUE;
+  /** A path or detour was planned: {@link #wayClosest} starts again from the new way's length. */
+  private boolean replanned;
+  /** Seconds before it may search the detour's wider windows again, after they found no way round. */
+  private float noWideFor;
+  /** Times in a row the wider windows found no way round (see {@link #missedWide}). */
+  private int wideMisses;
   /** Seconds it has stood still because of others since it last got closer to a waypoint. */
   private float waited;
   private final Vector3f feet = new Vector3f();
@@ -122,6 +138,11 @@ public class NavAgent extends Component {
   /** Way round standing agents, planned when stuck among them; empty when not detouring. */
   private final List<Vector3f> detour = new ArrayList<>();
   private int detourNext;
+  /**
+   * Index of the path's first waypoint after the point where the detour rejoins the path, if the detour gets there;
+   * -1 if not (or the path was planned again since). Its end heads on for that waypoint, not back to one it went round.
+   */
+  private int detourJoins = -1;
   private boolean needsDetour;
   private Detour detourPlanner;
   /** Where it arrived last, while it walks away from there (it may then ask the group it left to make room). */
@@ -142,6 +163,10 @@ public class NavAgent extends Component {
   int plans;
   /** Number of times it started making room (see {@link #makeRoom}), for tests. */
   int yields;
+  /** Number of detours planned round standing agents (not counting plans that found none), for tests. */
+  int detours;
+  /** Number of times the watchdog made it plan again (see {@link #update}), for tests. */
+  int watchdogs;
   // bookkeeping of the grid's AgentIndex
   int indexRound = Integer.MIN_VALUE;
   long indexKey;
@@ -170,6 +195,9 @@ public class NavAgent extends Component {
     this.watchdog = 0f;
     this.strict = false;
     this.closest = Float.MAX_VALUE;
+    this.wayClosest = Float.MAX_VALUE;
+    this.noWideFor = 0f;
+    this.wideMisses = 0;
     this.detour.clear();
   }
 
@@ -198,6 +226,11 @@ public class NavAgent extends Component {
   /** The planned waypoints (the last is the destination); empty before planning or when there is no way. */
   public List<Vector3f> path() {
     return this.path;
+  }
+
+  /** Its detour planner (null before the first detour), for tests. */
+  Detour detourPlanner() {
+    return this.detourPlanner;
   }
 
   /** The detour it follows round standing agents (its remaining turning points), for tests; empty when none. */
@@ -242,6 +275,9 @@ public class NavAgent extends Component {
       return;
     }
     this.sinceRepath += dt;
+    if (this.noWideFor > 0f) {
+      this.noWideFor -= dt;
+    }
     if (this.needsPath || this.repathInterval > 0f && this.sinceRepath >= this.repathInterval) {
       plan();
     }
@@ -270,19 +306,36 @@ public class NavAgent extends Component {
       return;
     }
     // Getting unstuck, in steps: no progress to where it heads for stuckTime / 2 -> detour round standing agents (it
-    // may squeeze 3 cm); for stuckTime -> plan the path again and a detour. No closer to the destination for stuckTime
-    // (the watchdog, again every stuckTime / 2) -> plan again with a detour that does not squeeze and, when leaving a
-    // group, ask its members in the way to make room. Moving on the spot does not count as progress.
-    // closer to the destination than ever since it was set?
+    // may squeeze 3 cm); for stuckTime -> plan the path again and a detour. Neither closer to the destination nor along
+    // its way for stuckTime (the watchdog, again every stuckTime / 2) -> plan again with a detour that does not squeeze
+    // and, when leaving a group, ask its members in the way to make room. Moving on the spot does not count as
+    // progress.
+    // closer to the destination than ever since it was set, or a good bit further along the way it follows (the
+    // detour, then the path) than since it was planned? Planning a new way, longer or not, is no progress; walking
+    // along one that first leads away from the destination (round a wall, out of a dead end) is
     final float left = (float) Math.hypot(this.destination.x - this.feet.x, this.destination.z - this.feet.z);
+    final float way = wayLeft();
+    if (this.replanned) {
+      this.wayClosest = way;
+      this.replanned = false;
+    }
+    boolean progress = false;
     if (left < this.closest - 0.05f) {
       this.closest = left;
+      progress = true;
+    }
+    if (way < this.wayClosest - Math.max(0.05f, WAY_PROGRESS * this.speed * this.stuckTime)) {
+      this.wayClosest = way;
+      progress = true;
+    }
+    if (progress) {
       this.stalled = 0f;
       this.watchdog = this.stuckTime;
     } else if ((this.stalled += dt) >= this.watchdog && this.avoidOthers && this.watchdog > 0f) {
-      // no closer to the destination for a while, whatever it has tried: plan again, without squeezing (a gap it
-      // could not pass) and asking its old group for room if it is leaving one
+      // no closer to the destination nor along its way for a while, whatever it has tried: plan again, without
+      // squeezing (a gap it could not pass) and asking its old group for room if it is leaving one
       this.watchdog += this.stuckTime * 0.5f;
+      this.watchdogs++;
       this.needsPath = true;
       this.needsDetour = true;
       this.strict = true;
@@ -350,6 +403,32 @@ public class NavAgent extends Component {
     this.next = this.path.size() > 1 ? 1 : 0;
     this.bestDistance = Float.MAX_VALUE;
     this.sinceProgress = 0f;
+    this.replanned = true;
+    this.detourJoins = -1;
+  }
+
+  /**
+   * Length (on the XZ plane) of the way left: along the rest of the detour, if any, then from there along the path's
+   * remaining waypoints. Following it, passing a waypoint or ending a detour never makes it longer.
+   */
+  private float wayLeft() {
+    float sum = 0f;
+    float x = this.feet.x;
+    float z = this.feet.z;
+    for (int j = this.detourNext; j < this.detour.size(); j++) {
+      final var p = this.detour.get(j);
+      sum += (float) Math.hypot(p.x - x, p.z - z);
+      x = p.x;
+      z = p.z;
+    }
+    final int from = this.detourNext < this.detour.size() ? Math.max(this.next, this.detourJoins) : this.next;
+    for (int k = from; k < this.path.size(); k++) {
+      final var p = this.path.get(k);
+      sum += (float) Math.hypot(p.x - x, p.z - z);
+      x = p.x;
+      z = p.z;
+    }
+    return sum;
   }
 
   // ---- detours round standing agents ------------------------------------------------------------------------------
@@ -359,6 +438,11 @@ public class NavAgent extends Component {
    * detour is searched on finds gaps that are just wide enough.
    */
   private static final float SQUEEZE = 0.03f;
+  /**
+   * Part of the way it can walk in {@link #stuckTime} that it must get further along its way (not closer to the
+   * destination) for the watchdog to count it as progress: much more than shuffling on the spot.
+   */
+  private static final float WAY_PROGRESS = 0.25f;
   /** How far along the path (in metres) a detour rejoins it. */
   private static final float DETOUR_REJOIN = 3f;
   /** Distance to a detour point at which it heads for the next one, in metres. */
@@ -423,7 +507,8 @@ public class NavAgent extends Component {
     }
     this.blockerCount = n;
     this.blockerReach = reach;
-    final boolean found = planner.plan(this.feet, rejoin, this.detour, this.widening);
+    final boolean found = planner.plan(this.feet, rejoin, this.detour, this.widening, this.noWideFor <= 0f);
+    missedWide(planner);
     if (this.leaving && this.stalled >= this.stuckTime && (strictNow || !(found && planner.reached()))) {
       // shut in by the group it is leaving: plan through those of them that may make room, and ask the ones in reach
       planner.clearBlockers();
@@ -432,7 +517,9 @@ public class NavAgent extends Component {
         planner.addBlocker(at[2 * i], at[2 * i + 1], this.radius + a.radius - this.squeeze, mayMakeRoom(a) ? i : -1);
       }
       this.blockerReach = reach;
-      if (planner.plan(this.feet, rejoin, this.detour, this.widening)) {
+      final boolean through = planner.plan(this.feet, rejoin, this.detour, this.widening, this.noWideFor <= 0f);
+      missedWide(planner);
+      if (through) {
         final float[] way = planner.way(WAY_BEYOND, new float[0]);
         final int points = planner.wayCount;
         for (int i = 0; i < n; i++) {
@@ -449,7 +536,31 @@ public class NavAgent extends Component {
     }
     this.detourNext = 0;
     this.bestDistance = Float.MAX_VALUE;
+    this.detourJoins = !this.detour.isEmpty() && planner.reached() ? Math.min(k, this.path.size() - 1) : -1;
+    if (!this.detour.isEmpty()) {
+      this.detours++;
+      this.replanned = true;
+    }
   }
+
+  /**
+   * After a detour search in the wider windows: if they found no way round, it does not search them again for twice
+   * {@link #stuckTime}, then 4 and from then on 8 times that while they keep finding none (the agents in the way
+   * stand still; a gap that opens near it is still found in the first window). Once they find a way, or it is given a
+   * new destination, it starts again from twice.
+   */
+  private void missedWide(Detour planner) {
+    if (planner.widened()) {
+      if (planner.reached()) {
+        this.wideMisses = 0;
+      } else {
+        this.noWideFor = this.stuckTime * (2 << Math.min(this.wideMisses++, WIDE_BACKOFF));
+      }
+    }
+  }
+
+  /** The longest wait between searches of the wider windows that find no way round is 2^(this + 1) stuckTimes. */
+  private static final int WIDE_BACKOFF = 2;
 
   /** Standing agents added to the detour planner from {@link #neighbours} (its first ones), and how far it looked. */
   private int blockerCount;
@@ -748,6 +859,11 @@ public class NavAgent extends Component {
     }
     if (this.detourNext == this.detour.size()) {
       this.detour.clear();
+      if (this.detourJoins > this.next) {
+        // back on the path where the detour rejoined it: on to the waypoint after that point
+        this.next = this.detourJoins;
+        return this.path.get(this.next);
+      }
       return target;
     }
     return this.detour.get(this.detourNext);

@@ -818,8 +818,11 @@ or `engine.audio().play(clip, position)` for one-shots. Animation: `entity.add(n
   a gathered group can take several seconds (up to about 10 s for the agent on the goal of a group of 12). A detour
   round standing agents is searched in windows at most 38.4 m across (less with grid cells under 0.2 m), centred
   between the agent and the point 3 m along its path where it rejoins it: a row of standing agents across its way
-  (for example from a wall) that reaches up to about 15 m sideways past the agent is walked round, past a longer one
-  the agent waits until they move.
+  (for example from a wall) that reaches up to about 18 m sideways past the agent is walked round (measured: 18.3 m
+  arrives, 18.9 m does not), also round the other end of a short wall when that way is shorter; an agent keeps to
+  a way that first leads away from its destination while it gets along it. Past a longer row the agent waits until
+  they move (at the point nearest its way that it found), and searches the wide windows again only after 2, 4, then
+  every 8 times `stuckTime`.
 - At most 8 lights per frame in a forward renderer; only the first directional light has cascaded shadows and at most
   4 point or spot lights cast shadows. Reflection probes need a sky (they replace its light), are captured once
   (or every `refreshFrames`), at most one per frame, see only opaque surfaces, and at most four apply per frame
