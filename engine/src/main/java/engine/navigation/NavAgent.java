@@ -296,8 +296,11 @@ public class NavAgent extends Component {
     }
     final var target = this.path.get(this.next);
     final float distance = flat(target);
-    if (this.next == this.path.size() - 1
-        && (distance <= this.stopDistance || this.avoidOthers && nextToArrived(target, distance))) {
+    // the path ends on the centre of the destination's cell, up to 0.35 m from the destination itself: an avoiding
+    // agent also stops within stopDistance of the destination, else an agent standing next to that centre could keep
+    // it from getting within stopDistance of it for ever, though it stands on its destination (QA on PR #65)
+    if (this.next == this.path.size() - 1 && (distance <= this.stopDistance
+        || this.avoidOthers && (atDestination(target) || nextToArrived(target, distance)))) {
       this.hasDestination = false;
       this.arrived = true;
       this.leaving = false;
@@ -1141,6 +1144,12 @@ public class NavAgent extends Component {
     if (body != null) {
       body.walk(0f, 0f);
     }
+  }
+
+  /** True if it stands within {@link #stopDistance} of the destination, on the floor of {@code end} (the path's end). */
+  private boolean atDestination(Vector3f end) {
+    return flat(this.destination) <= this.stopDistance
+        && Math.abs(this.feet.y - end.y) < this.grid.settings().agentHeight;
   }
 
   private float flat(Vector3f p) {
