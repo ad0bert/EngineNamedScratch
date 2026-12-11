@@ -208,6 +208,44 @@ class NavWallEndTest {
     }
   }
 
+  @Test
+  void agentsLeavingAGroupArriveOverManySeeds() {
+    // QA on PR #65: with seeds 117 and 172 (and the older 126) a leaver stood for ever 0.22 m from the centre of its
+    // destination's cell, which an agent that had arrived elsewhere kept it from reaching, though it stood within
+    // stopDistance of its destination. Without controllers every seed up to 200 (fast); with them the known ones.
+    for (final boolean together : new boolean[] { false, true }) {
+      for (long seed = 16; seed <= 200; seed++) {
+        leave(false, together, seed);
+      }
+      for (final long seed : new long[] { 117, 126, 172 }) {
+        leave(true, together, seed);
+      }
+    }
+  }
+
+  @Test
+  void anAgentStopsAtItsDestinationWhenAnotherStandsByTheCentreOfItsCell() {
+    // the path ends on the centre of the destination's cell (2.25, 2.25), 0.28 m from the destination (2.05, 2.05);
+    // an agent standing at (2.5, 2.5) is 0.35 m from that centre, so the walker cannot get within stopDistance of the
+    // centre without coming closer to it than their two radii; on its way there it passes its destination
+    for (final boolean controllers : new boolean[] { false, true }) {
+      final var w = new World(controllers);
+      w.agent(2.5f, 2.5f);
+      final var walker = w.agent(2.05f, 1f);
+      w.scene.flush();
+      w.step(List.of());
+      final var destination = new Vector3f(2.05f, 0f, 2.05f);
+      walker.setDestination(destination);
+      for (int s = 0; s < 600 && !walker.hasArrived(); s++) {
+        w.step(List.of(walker));
+      }
+      final var p = walker.entity().transform().position();
+      assertTrue(walker.hasArrived(), "controller " + controllers + ": it arrives, stands at " + p);
+      assertTrue(Math.hypot(p.x - destination.x, p.z - destination.z) <= walker.stopDistance + 1e-4,
+          "controller " + controllers + ": within stopDistance of its destination, at " + p);
+    }
+  }
+
   // ---- criterion 2: detours next to a wall ------------------------------------------------------------------------
 
   /** Length of the polyline from {@code from} through {@code points}, on the XZ plane. */

@@ -85,6 +85,10 @@ final class Detour {
   private boolean edge;
   /** Points written by the last {@link #way}. */
   int wayCount;
+  /** Number of times {@link #plan} searched the wider windows (the widest, then the coarser ones), for tests. */
+  int widenings;
+  /** The last {@link #plan} searched the wider windows. */
+  private boolean widened;
 
   Detour(NavGrid grid) {
     this.grid = grid;
@@ -113,6 +117,11 @@ final class Detour {
     this.blockers[i + 2] = reach;
     this.blockers[i + 3] = tag;
     this.blockers[i + 4] = 0f;
+  }
+
+  /** True if the last {@link #plan} searched the wider windows (not only the first one). */
+  boolean widened() {
+    return this.widened;
   }
 
   /** True if the last {@link #plan} reached its end point (not only the point nearest to it). */
@@ -218,7 +227,17 @@ final class Detour {
    * window before searching it.
    */
   boolean plan(Vector3f from, Vector3f to, List<Vector3f> out, Widening widening) {
+    return plan(from, to, out, widening, true);
+  }
+
+  /**
+   * Like {@link #plan(Vector3f, Vector3f, List, Widening)}; without {@code wide} it searches only the first window
+   * (no wider ones), so that an agent that has just found no way round in them does not search them again at once.
+   * {@link #widened()} tells whether it searched the wider ones.
+   */
+  boolean plan(Vector3f from, Vector3f to, List<Vector3f> out, Widening widening, boolean wide) {
     out.clear();
+    this.widened = false;
     this.reached = false;
     for (int b = 0; b < this.blockerCount * STRIDE; b += STRIDE) {
       this.blockers[b + 4] = 0f;
@@ -227,21 +246,26 @@ final class Detour {
     this.fine = Math.min(STEP, this.grid.settings().cellSize * 0.5f);
     this.step = this.fine;
     int best = search(from, to, false);
-    if (!this.reached && this.edge) {
+    if (wide && !this.reached && this.edge) {
       // the way round may lie outside the window (a long row of agents): look in the widest one, then (if the rejoin
       // point is free) in ones twice and four times as wide on coarser lattices, before settling for the nearest point
+      this.widenings++;
+      this.widened = true;
       widen(from, to, widening);
       best = search(from, to, true);
       final boolean free = !blocked(to.x, to.z) && this.grid.isWalkable(to);
+      if (free && !this.reached && this.edge) {
+        keep(best);
+      }
       for (int level = 1; level <= WIDEN && free && !this.reached && this.edge; level++) {
         this.step = this.fine * (1 << level);
         widen(from, to, widening);
         best = search(from, to, true);
       }
       if (!this.reached && this.step != this.fine) {
-        // none got there: the fine lattice's nearest point is the better one
-        this.step = this.fine;
-        best = search(from, to, true);
+        // none got there: the fine lattice's nearest point is the better one (the blockers added for the coarser
+        // windows lie outside its window, a controller's skin aside, so searching it again would find the same way)
+        best = restore();
       }
     }
     if (best < 0) {
@@ -251,6 +275,9 @@ final class Detour {
     int count = 0;
     for (int c = best; c >= 0; c = this.parent[c]) {
       count++;
+    }
+    if (count < 2) {
+      return true; // it reached the end point's lattice cell where it starts: no turning points
     }
     if (this.cells.length < count) {
       this.cells = new int[Math.max(count, this.cells.length * 2)];
@@ -293,6 +320,44 @@ final class Detour {
       out.get(out.size() - 1).set(to); // end on the rejoin point itself, not the lattice cell holding it
     }
     return true;
+  }
+
+  /** The way to the best cell of the widest fine window, kept while the coarser windows are searched. */
+  private int[] kept = new int[0];
+  private float[] keptHeights = new float[0];
+  private int keptCount;
+  private float keptX0;
+  private float keptZ0;
+  private int keptSide;
+
+  /** Keeps the window and the lattice cells (with their floor heights) from the start to {@code best} (if any). */
+  private void keep(int best) {
+    this.keptCount = 0;
+    this.keptX0 = this.x0;
+    this.keptZ0 = this.z0;
+    this.keptSide = this.side;
+    for (int c = best; c >= 0; c = this.parent[c]) {
+      if (this.keptCount == this.kept.length) {
+        this.kept = Arrays.copyOf(this.kept, this.keptCount * 2 + 16);
+        this.keptHeights = Arrays.copyOf(this.keptHeights, this.kept.length);
+      }
+      this.kept[this.keptCount] = c;
+      this.keptHeights[this.keptCount++] = this.heights[c];
+    }
+  }
+
+  /** Puts back the window and way of {@link #keep}; returns its best cell, or -1 if there was none. */
+  private int restore() {
+    this.step = this.fine;
+    this.x0 = this.keptX0;
+    this.z0 = this.keptZ0;
+    this.side = this.keptSide;
+    for (int i = 0; i < this.keptCount; i++) {
+      final int c = this.kept[i];
+      this.parent[c] = i + 1 < this.keptCount ? this.kept[i + 1] : -1;
+      this.heights[c] = this.keptHeights[i];
+    }
+    return this.keptCount > 0 ? this.kept[0] : -1;
   }
 
   /** Asks {@code widening} for the blockers of the widest window at the current {@link #step}. */
