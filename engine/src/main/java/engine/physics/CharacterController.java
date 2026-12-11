@@ -442,7 +442,9 @@ public class CharacterController extends Component {
           return;
         }
         this.tmp.normalize();
-        this.remaining.set(this.tmp).mul(this.remaining.dot(this.tmp));
+        // the part of the move along the crease (read before remaining is overwritten: #59)
+        final float along = this.remaining.dot(this.tmp);
+        this.remaining.set(this.tmp).mul(along);
       }
       this.lastPlane.set(n);
       hasPlane = true;
