@@ -110,6 +110,13 @@ public class DemoGame implements Game {
   private final java.util.Map<Entity, Float> retryIn = new java.util.HashMap<>();
   /** A companion with no way to the player tries again after this many seconds (a failed plan searches the map). */
   private static final float RETRY_BLOCKED = 1f;
+  /** How far from an unreachable player a companion still looks for a spot to wait at. */
+  private static final float APPROACH_RADIUS = 30f;
+  /** The area of the navigation grid: the field and the hills behind it. */
+  private static final float NAV_MIN_X = -60f;
+  private static final float NAV_MAX_X = 60f;
+  private static final float NAV_MIN_Z = -100f;
+  private static final float NAV_MAX_Z = 30f;
   /** Most companions the demo makes; more than this is clamped. */
   private static final int MAX_COMPANIONS = 64;
   private NavGrid navigation;
@@ -927,17 +934,19 @@ public class DemoGame implements Game {
 
   /**
    * The companions keep within a few metres of the player, planning their way on the navigation grid and stepping
-   * round each other; while wandering (`G`) each walks to random places instead. A plan that finds no way (the
-   * player on a roof, say) searches the whole grid, so a blocked companion asks again only when the player moved on
-   * or one to two times {@link #RETRY_BLOCKED} seconds passed (spread so they do not all plan in the same
-   * frame), not every frame.
+   * round each other; while wandering (`G`) each walks to random places instead. A player they cannot reach (on a
+   * roof, or off the grid) is approached as near as they can get ({@link #nearestReachable}). A companion whose plan
+   * still finds no way asks again only when the player moved on or one to two times {@link #RETRY_BLOCKED} seconds
+   * passed (spread so they do not all plan in the same frame), not every frame.
    */
   private void followPlayer(Engine engine, float dt) {
     if (this.navigation == null) {
       final long t0 = System.nanoTime();
       final var settings = new NavGrid.Settings();
       settings.layerMask = ~PhysicsSystem.layers(LAYER_DEBRIS);
-      this.navigation = NavGrid.bake(engine.physics(), engine.scene(), settings, -30f, -2f, -30f, 30f, 8f, 30f);
+      // the field (x, z in -30..30) and the hills behind it (x in -60..60, z in -100..-30, up to about 15 m high)
+      this.navigation = NavGrid.bake(engine.physics(), engine.scene(), settings, NAV_MIN_X, -2f, NAV_MIN_Z, NAV_MAX_X,
+          18f, NAV_MAX_Z);
       log.info("Baked a navigation grid of {} x {} cells ({} walkable) in {} ms", this.navigation.width(),
           this.navigation.depth(), this.navigation.walkableCount(), (System.nanoTime() - t0) / 1_000_000);
       for (final var companion : this.companions) {
@@ -988,11 +997,43 @@ public class DemoGame implements Game {
       final float retry = this.retryIn.merge(companion, -dt, Float::sum);
       if (far && (!agent.hasDestination() || sent == null || sent.distance(target) > 1.5f
           || agent.isPathBlocked() && retry <= 0f)) {
-        agent.setDestination(target); // plans again only when the player moved on, or now and then when blocked
+        // plans again only when the player moved on, or now and then when blocked; a player it cannot reach (on a
+        // roof, off the grid) is approached as near as it can get
+        final var goal = this.navigation.isReachable(at, target) ? target : nearestReachable(at, target);
+        if (goal != null) {
+          agent.setDestination(goal);
+        }
         this.followTarget.put(companion, new Vector3f(target));
         this.retryIn.put(companion, RETRY_BLOCKED * (1f + this.wanderRandom.nextFloat())); // spread over frames
       }
     }
+  }
+
+  /**
+   * The point nearest to {@code player} (on the XZ plane, within {@link #APPROACH_RADIUS} metres) that an agent at
+   * {@code from} can walk to, or null if there is none. A player outside the grid is first moved onto its edge. Rings
+   * of points round that spot are tried at the player's height and at the agent's, so a player on a roof is
+   * approached on the ground below. Only runs when the player itself cannot be reached; {@link NavGrid#isReachable}
+   * is cheap (no search), so the few thousand tests are too.
+   */
+  private Vector3f nearestReachable(Vector3f from, Vector3f player) {
+    final var target = new Vector3f(Math.clamp(player.x, NAV_MIN_X, NAV_MAX_X), player.y,
+        Math.clamp(player.z, NAV_MIN_Z, NAV_MAX_Z));
+    final var probe = new Vector3f();
+    for (float r = 0.5f; r <= APPROACH_RADIUS; r += 0.5f) {
+      final int steps = Math.max(8, (int) (2f * Math.PI * r / 0.5f)); // about every half metre round the ring
+      for (int i = 0; i < steps; i++) {
+        final double a = 2.0 * Math.PI * i / steps;
+        for (final float y : new float[] {target.y, from.y}) {
+          probe.set(target.x + r * (float) Math.cos(a), y, target.z + r * (float) Math.sin(a));
+          if (this.navigation.isReachable(from, probe)) {
+            final var spot = this.navigation.nearestWalkable(probe, 1f);
+            return spot != null ? spot : new Vector3f(probe);
+          }
+        }
+      }
+    }
+    return null;
   }
 
   @Override
