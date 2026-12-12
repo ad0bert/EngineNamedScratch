@@ -24,6 +24,7 @@ import engine.render.Material;
 import engine.render.MeshData;
 import engine.render.MeshFactory;
 import engine.render.RenderBackend;
+import engine.render.TextureOptions;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 
@@ -119,6 +120,14 @@ public class ResourceManager {
   /** Like {@link #texture(String, ImageData)} for data (normal maps, height maps...), which is used as stored. */
   public GpuTexture dataTexture(String key, ImageData image) {
     return this.textures.computeIfAbsent(key, k -> remember(this.backend.createTexture(image, false), k));
+  }
+
+  /**
+   * Like {@link #texture(String, ImageData)} with explicit storage and sampling, e.g.
+   * {@link TextureOptions#DATA_CLAMPED} for a map that covers an area once (a splat map).
+   */
+  public GpuTexture texture(String key, ImageData image, TextureOptions options) {
+    return this.textures.computeIfAbsent(key, k -> remember(this.backend.createTexture(image, options), k));
   }
 
   /** A single mesh from an OBJ file; materials are ignored. */

@@ -15,6 +15,7 @@ import engine.render.Overlay;
 import engine.render.RenderBackend;
 import engine.render.RenderSettings;
 import engine.render.RenderStats;
+import engine.render.TextureOptions;
 import lombok.Getter;
 
 /** OpenGL 3.3 core implementation of {@link RenderBackend}. */
@@ -54,6 +55,11 @@ public final class GlBackend implements RenderBackend {
   @Override
   public GpuTexture createTexture(ImageData image, boolean srgb) {
     return new GlTexture(this.glSupplier, image, srgb);
+  }
+
+  @Override
+  public GpuTexture createTexture(ImageData image, TextureOptions options) {
+    return new GlTexture(this.glSupplier, image, options);
   }
 
   @Override
