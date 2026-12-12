@@ -199,7 +199,8 @@ class TerrainSplatTest {
   void theShadersUvMappingHitsTheTexelOfEachSample() throws IOException {
     final String glsl;
     try (InputStream in = TerrainSplatTest.class.getClassLoader().getResourceAsStream(Terrain.SPLAT_SHADER)) {
-      glsl = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+      // a Windows checkout may give the shader CRLF line endings
+      glsl = new String(in.readAllBytes(), StandardCharsets.UTF_8).replace("\r\n", "\n");
     }
     // the reference below is the shader's formula
     assertTrue(glsl.contains("return (uv * uTextureSize / uSpacing + 0.5) / vec2(uColumns, uRows);"), glsl);

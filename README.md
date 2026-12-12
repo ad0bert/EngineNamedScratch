@@ -61,7 +61,7 @@ System properties:
 | `demo.paused=true` | demo only: start in the pause menu |
 | `demo.probe=false` | demo only: the room by the field without its reflection probe |
 | `demo.assets=dir` | demo only: an asset directory whose files replace the demo's and the engine's shaders (`dir/shaders/tonemap.frag`) |
-| `demo.companions=N` | demo only: N companions (1 to 64, default 1) that follow you and step round each other, to try navigation crowds |
+| `demo.companions=N` | demo only: N companions (1 to 64, default 1) that follow you (also onto the hills; where they cannot reach you, as near as they can get) and step round each other, to try navigation crowds |
 | `demo.wander=true` | demo only: the companions start wandering to random places instead of following you (`G` switches) |
 | `demo.outline=true` | demo only: ink outlines over everything (the kits module's `ToonPlugin`) |
 | `game.net=host` or `game.net=join` | demo only: the co-op multiplayer example (`demo/src/main/java/game/net/`, see [Multiplayer quick start](#multiplayer-quick-start)) instead of the demo scene; host, or join a host |
