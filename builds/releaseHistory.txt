@@ -1,3 +1,14 @@
+Version 0.14.0
+Built-in terrain splat shader. Contains:
+- Terrain: Terrain.Settings.splat (Terrain.Splat().layer(texture, rule)) draws up to four textures blended by height
+  and slope with a built-in shader; TextureOptions with RenderBackend.createTexture(image, options) and
+  ResourceManager.texture(key, image, options) for clamped data textures without mipmaps (#57)
+- Physics: a CharacterController squeezed between two surfaces no longer jumps onto other characters or wall tops (#59)
+- Navigation: agents keep to detours that first lead away from their goal (short walls, U-shaped paths), walk round
+  rows of standing agents up to about 18 m, cost less while waiting, and arrive within stopDistance of their
+  destination; known issue: a gathering agent next to a wall end can rarely circle the group (#58)
+- Demo: splat-shaded hills; companions follow onto the hills and approach an unreachable player (#70)
+
 Version 0.13.0
 Terrain splat maps and dependable navigation. Contains:
 - Terrain: SplatMap.build(field, rules...) computes up to four texture layer weights (RGBA, summing to 255) per
