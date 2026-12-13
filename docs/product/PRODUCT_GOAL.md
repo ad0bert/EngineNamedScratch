@@ -17,11 +17,12 @@ Linux.
 ## Current focus (next releases)
 - [ ] Close the most painful "Known limitations" in README.md, in this order:
   1. Fix what v0.14.0 shipped broken: agents gathering next to a wall end circling their group (#72), each splat
-     terrain keeping its own splat map (#68).
+     terrain keeping its own splat map (#68), then the side effects of the gathering fix (#78: a turn-back round a
+     row next to a long wall, groups stopping as queues).
   2. Heightfield colliders for terrain (instead of triangle meshes): the collider (#66), then navigation baking and
-     `Terrain.build` using it, bringing the demo's first-frame navigation bake (about 5 s since #70) back down.
+     `Terrain.build` using it (#79), bringing the demo's first-frame navigation bake (about 5 s since #70) back down.
   3. Character controller and navigation edge cases: capsules walking down stairs (#67) and sliding along walls that
-     are not axis-aligned (#69), capsule agents freezing behind a ~12 m wall (follow-up to #72).
+     are not axis-aligned (#69), capsule agents freezing next to a wall on a detour (#80).
   Done: nav agents avoiding each other and UI text wrapping (v0.11.0); splat weights by height and slope (#48),
   `isReachable` agreeing with `findPath` (#47) and detours next to wall ends (#39) (v0.13.0); built-in terrain splat
   shader (#57), detours round short walls (#58) and capsules no longer popping onto each other (#59) (v0.14.0).
