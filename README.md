@@ -856,14 +856,16 @@ or `engine.audio().play(clip, position)` for one-shots. Animation: `entity.add(n
   the step. A `CharacterController` stays upright (it turns only about Y), takes the ground's motion at the point it
   stands on but not its turn, and is seen by bodies as a static collider moved by code, so it pushes them only
   through `mass`, while bodies that run into it meet an immovable wall.
+- Heightfield colliders: `Terrain.build` does not use them yet (it gives its chunks triangle-mesh colliders, which
+  cost more memory than the heights), and `NavGrid` does not bake them yet (it bakes mesh colliders only). A
+  `HeightfieldCollider` has no holes, no per-cell materials and no changing of heights after it is made, is not saved
+  in scene files, belongs on static entities (not on moving rigidbodies) and never collides with a mesh or another
+  heightfield.
 - Terrain splatting blends at most four layers with one colour texture each: no normal or roughness maps per layer,
   no triplanar mapping (steep slopes stretch the layers), and every chunk of a terrain shares one material. More
   needs a shader of your own (see Terrain splatting). Terrain chunks are generated meshes without resource keys, so scene files leave them out: build the terrain again
-  when loading. `Terrain.build` still gives its chunks triangle-mesh colliders, which cost more memory than the
-  heights; a `HeightfieldCollider` keeps only the heights, but `Terrain.build` does not use it yet and `NavGrid` does
-  not bake it yet (it bakes mesh colliders only). A heightfield collider has no holes, no per-cell materials, no
-  changing of heights after it is made, is not saved in scene files, belongs on static entities (not on moving
-  rigidbodies) and never collides with a mesh or another heightfield.
+  when loading. Its colliders are triangle meshes (no dedicated heightfield shape), which costs more memory than the
+  heights themselves.
 - Navigation grids are 2.5D: walkable heights are sampled at cell centres (a cell is walkable if its centre is and
   the agent fits there), so narrow gaps smaller than a cell may close, and jumps or drops are not links in the graph.
   Baking is synchronous and costs about a millisecond per 10 cells (1.6 s for the demo's 120 x 120 cells in the CI

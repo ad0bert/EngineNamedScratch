@@ -372,6 +372,161 @@ class HeightfieldColliderTest {
     compareRays(hf, mesh, world);
   }
 
+  /** The 65 x 65 field (spacing 1) of the grid-line ray tests. */
+  private static Heightfield gridLineField() {
+    return Heightfield.generate(65, 65, 1f, (x, z) -> 6f * Heightfield.fbm(x, z, 0.08f, 4, 3L));
+  }
+
+  /**
+   * Casts every ray (world origin and direction) at both colliders. Returns {heightfield misses, mesh misses, rays the
+   * mesh hits and the heightfield misses}; fails if a ray hits both at different distances.
+   */
+  private int[] countMisses(Collider hf, Collider mesh, List<float[]> rays, float maxDistance) {
+    int hfMisses = 0;
+    int meshMisses = 0;
+    int lost = 0;
+    for (final float[] ray : rays) {
+      final var o = new Vector3f(ray[0], ray[1], ray[2]);
+      final var d = new Vector3f(ray[3], ray[4], ray[5]).normalize();
+      final var a = this.physics.raycast(List.of(hf), o, d, maxDistance, c -> true);
+      final var b = this.physics.raycast(List.of(mesh), o, d, maxDistance, c -> true);
+      hfMisses += a.isPresent() ? 0 : 1;
+      meshMisses += b.isPresent() ? 0 : 1;
+      lost += b.isPresent() && a.isEmpty() ? 1 : 0;
+      if (a.isPresent() && b.isPresent()) {
+        assertEquals(b.get().distance(), a.get().distance(), 1e-3f * Math.max(1f, b.get().distance()),
+            "ray " + o + " " + d);
+      }
+    }
+    System.out.printf("%d rays: heightfield misses %d, mesh misses %d, mesh hits that the heightfield misses %d%n",
+        rays.size(), hfMisses, meshMisses, lost);
+    assertTrue(meshMisses < rays.size() / 2, "most rays hit the mesh: " + meshMisses + " misses");
+    return new int[] { hfMisses, meshMisses, lost };
+  }
+
+  /** Local rays in the vertical planes of the grid lines (x = column, z = row, x - z = k), going down across. */
+  private static List<float[]> gridLineRays(int columns, int rows, float spacing, long seed) {
+    final var rnd = new Random(seed);
+    final List<float[]> out = new ArrayList<>();
+    for (int c = 0; c < columns; c += 2) {
+      for (int k = 0; k < 6; k++) {
+        final float down = 0.1f + 0.8f * rnd.nextFloat();
+        final float along = rnd.nextBoolean() ? 1f : -1f;
+        final float start = along > 0f ? -2f : (rows - 1) * spacing + 2f;
+        out.add(new float[] { c * spacing, 12f, start, 0f, -down, along }); // x = column
+        out.add(new float[] { start, 12f, c * spacing, along, -down, 0f }); // z = row
+        out.add(new float[] { c * spacing - 2f, 12f, -2f, 1f, -down, 1f }); // the cell diagonals
+      }
+    }
+    return out;
+  }
+
+  /** Straight down onto local cell edges: points on x = column, z = row and the diagonals. */
+  private static List<float[]> edgePoints(int columns, int rows, float spacing, int count, long seed) {
+    final var rnd = new Random(seed);
+    final List<float[]> out = new ArrayList<>();
+    for (int i = 0; i < count; i++) {
+      final int c = rnd.nextInt(columns - 1);
+      final int r = rnd.nextInt(rows - 1);
+      final float t = rnd.nextFloat();
+      switch (i % 3) {
+        case 0 -> out.add(new float[] { c * spacing, r * spacing + t * spacing });
+        case 1 -> out.add(new float[] { c * spacing + t * spacing, r * spacing });
+        default -> out.add(new float[] { (c + t) * spacing, (r + t) * spacing });
+      }
+    }
+    return out;
+  }
+
+  /** Rays in local space taken into world space through the entity's matrix. */
+  private static List<float[]> toWorld(Entity e, List<float[]> local) {
+    final var m = e.transform().worldMatrix(new org.joml.Matrix4f());
+    final List<float[]> world = new ArrayList<>();
+    for (final float[] r : local) {
+      final var o = m.transformPosition(new Vector3f(r[0], r[1], r[2]));
+      final var d = m.transformDirection(new Vector3f(r[3], r[4], r[5]));
+      world.add(new float[] { o.x, o.y, o.z, d.x, d.y, d.z });
+    }
+    return world;
+  }
+
+  @Test
+  void raysAlongGridLinesHitATurnedField() {
+    final var f = gridLineField();
+    final float[][] eulers = { { 0f, 0f, 0f }, { 0f, 30f, 0f }, { 10f, 30f, -5f }, { 10f, 30f, -5f } };
+    for (int k = 0; k < eulers.length; k++) {
+      final var hf = heightfield(f);
+      final var mesh = mesh(f);
+      final float[] euler = eulers[k];
+      final boolean scaled = k == 3;
+      final Consumer<Entity> place = e -> {
+        e.transform().position().set(3f, -1f, 2f);
+        e.transform().setEulerDegrees(euler[0], euler[1], euler[2]);
+        if (scaled) {
+          e.transform().scale().set(2f, 0.5f, 3f);
+        }
+      };
+      final var he = add("hf" + k, hf);
+      place.accept(he);
+      place.accept(add("mesh" + k, mesh));
+      this.scene.flush();
+      final var rays = toWorld(he, gridLineRays(f.columns(), f.rows(), f.spacing(), 10L + k));
+      // the example ray of the QA report
+      rays.add(new float[] { 3.3660254f, 11.8f, 0.63397455f, 0.48087183f, -0.27395123f, 0.83289444f });
+      final int[] n = countMisses(hf, mesh, rays, 400f);
+      assertEquals(0, n[2], "case " + k + ": rays the mesh hits and the heightfield misses (heightfield misses "
+          + n[0] + ", mesh " + n[1] + " of " + rays.size() + ")");
+    }
+  }
+
+  @Test
+  void downwardRaysOnCellEdgesHitAFieldFarFromTheOrigin() {
+    final var f = gridLineField();
+    final var hf = heightfield(f);
+    final var mesh = mesh(f);
+    final Consumer<Entity> place = e -> {
+      e.transform().position().set(2000f, 0f, -2000f);
+      e.transform().setEulerDegrees(0f, 123f, 0f);
+    };
+    final var he = add("hf", hf);
+    place.accept(he);
+    place.accept(add("mesh", mesh));
+    this.scene.flush();
+    final List<float[]> local = new ArrayList<>();
+    for (final float[] p : edgePoints(f.columns(), f.rows(), f.spacing(), 4000, 7L)) {
+      local.add(new float[] { p[0], 20f, p[1], 0f, -1f, 0f });
+    }
+    final var rays = toWorld(he, local);
+    final int[] n = countMisses(hf, mesh, rays, 100f);
+    assertEquals(0, n[2], "rays the mesh hits and the heightfield misses (heightfield misses " + n[0] + ", mesh "
+        + n[1] + " of " + rays.size() + ")");
+  }
+
+  @Test
+  void nearlyVerticalRaysOnCellEdgesHitALargeTurnedField() {
+    final var f = Heightfield.generate(513, 513, 4f, (x, z) -> 30f * Heightfield.fbm(x, z, 0.005f, 4, 9L));
+    final var hf = heightfield(f);
+    final var mesh = mesh(f);
+    final Consumer<Entity> place = e -> {
+      e.transform().position().set(-1024f, 0f, -1024f);
+      e.transform().setEulerDegrees(0f, 90f, 0f);
+    };
+    final var he = add("hf", hf);
+    place.accept(he);
+    place.accept(add("mesh", mesh));
+    this.scene.flush();
+    final var rnd = new Random(11L);
+    final List<float[]> local = new ArrayList<>();
+    for (final float[] p : edgePoints(f.columns(), f.rows(), f.spacing(), 30000, 8L)) {
+      final double a = rnd.nextDouble() * 2.0 * Math.PI;
+      local.add(new float[] { p[0], 60f, p[1], (float) (1e-4 * Math.cos(a)), -1f, (float) (1e-4 * Math.sin(a)) });
+    }
+    final var rays = toWorld(he, local);
+    final int[] n = countMisses(hf, mesh, rays, 200f);
+    assertEquals(0, n[2], "rays the mesh hits and the heightfield misses (heightfield misses " + n[0] + ", mesh "
+        + n[1] + " of " + rays.size() + ")");
+  }
+
   @Test
   void boundsContainTheSurface() {
     final var f = fbmField();

@@ -45,6 +45,12 @@ public class HeightfieldCollider extends TriangleSurface {
   private final Matrix4f inverse = new Matrix4f();
   private boolean built;
   private boolean invertible;
+  /** Largest absolute row sum of the inverse's 3 x 3 part: how much a world error can grow in local space. */
+  private float inverseNorm;
+  /** Largest absolute world coordinate of the entity's origin. */
+  private float originSize;
+  private float best;
+  private int bestTriangle;
   private final Vector3f center = new Vector3f();
   private float radius;
   private final Vector3f tmp = new Vector3f();
@@ -155,7 +161,12 @@ public class HeightfieldCollider extends TriangleSurface {
     this.invertible = Math.abs(m.determinant3x3()) > 1e-20f;
     if (this.invertible) {
       m.invert(this.inverse);
+      final var inv = this.inverse;
+      this.inverseNorm = Math.max(Math.abs(inv.m00()) + Math.abs(inv.m10()) + Math.abs(inv.m20()),
+          Math.max(Math.abs(inv.m01()) + Math.abs(inv.m11()) + Math.abs(inv.m21()),
+              Math.abs(inv.m02()) + Math.abs(inv.m12()) + Math.abs(inv.m22())));
     }
+    this.originSize = Math.max(Math.abs(m.m30()), Math.max(Math.abs(m.m31()), Math.abs(m.m32())));
     // world box of the local box (grid by height range)
     float minX = Float.MAX_VALUE;
     float minY = Float.MAX_VALUE;
@@ -298,7 +309,15 @@ public class HeightfieldCollider extends TriangleSurface {
     // the ray in local space: same parameter, the local direction is not unit length
     final var lo = this.inverse.transformPosition(this.localOrigin.set(o));
     final var ld = this.inverse.transformDirection(this.localDir.set(d));
-    final float slack = 1e-4f * Math.max(1f, this.spacing);
+    // How far the local ray may be off: rounding in the world coordinates (which grow with the distance from the
+    // world origin) magnified by the inverse transform, plus rounding in the local coordinates. A ray closer than
+    // this to a cell's side also tests the cell on the other side, so a ray along an edge tests both of its triangles
+    // like the mesh's tree does.
+    final float worldSize = Math.max(this.originSize, Math.max(Math.abs(o.x), Math.max(Math.abs(o.y), Math.abs(o.z))));
+    final float localSize = Math.max(Math.max(width(), depth()), Math.max(Math.max(Math.abs(this.minHeight),
+        Math.abs(this.maxHeight)), Math.max(Math.abs(lo.x), Math.max(Math.abs(lo.y), Math.abs(lo.z)))));
+    final float slack = 1e-4f * Math.max(1f, this.spacing)
+        + 16f * (Math.ulp(worldSize) * this.inverseNorm + Math.ulp(localSize));
     float t0 = 0f;
     float t1 = maxDistance;
     for (int axis = 0; axis < 3; axis++) {
@@ -320,8 +339,8 @@ public class HeightfieldCollider extends TriangleSurface {
     if (!(t0 <= t1)) {
       return null;
     }
-    float best = maxDistance;
-    int bestTriangle = -1;
+    this.best = maxDistance;
+    this.bestTriangle = -1;
     final float horizontal = Math.abs(ld.x) + Math.abs(ld.z);
     if (horizontal <= 1e-6f * ld.length()) {
       // straight down (or up) in the grid: the cells around the point, so that an edge between cells is not missed
@@ -330,16 +349,12 @@ public class HeightfieldCollider extends TriangleSurface {
       this.cells.clear();
       localCandidates(px - slack, this.minHeight, pz - slack, px + slack, this.maxHeight, pz + slack, this.cells);
       for (int k = 0; k < this.cells.size(); k++) {
-        final int t = this.cells.get(k);
-        final float dist = ShapeTests.rayTriangle(this, t, o, d, best);
-        if (dist >= 0f && dist <= best) {
-          best = dist;
-          bestTriangle = t;
-        }
+        testTriangle(this.cells.get(k), o, d);
       }
-      return bestTriangle < 0 ? null : new float[] { best, bestTriangle };
+      return this.bestTriangle < 0 ? null : new float[] { this.best, this.bestTriangle };
     }
-    // walk the cells the ray crosses (Amanatides and Woo), nearest first
+    // walk the cells the ray crosses (Amanatides and Woo), nearest first; the walk may step one cell outside the grid
+    // while the ray runs along the grid's border
     final float sp = this.spacing;
     int col = cellIndex((lo.x + ld.x * t0) / sp, this.columns);
     int row = cellIndex((lo.z + ld.z * t0) / sp, this.rows);
@@ -349,49 +364,110 @@ public class HeightfieldCollider extends TriangleSurface {
     float nextZ = stepZ == 0 ? Float.POSITIVE_INFINITY : ((stepZ > 0 ? row + 1 : row) * sp - lo.z) / ld.z;
     final float deltaX = stepX == 0 ? Float.POSITIVE_INFINITY : sp / Math.abs(ld.x);
     final float deltaZ = stepZ == 0 ? Float.POSITIVE_INFINITY : sp / Math.abs(ld.z);
-    final int cellsPerRow = this.columns - 1;
     float enter = t0;
     final float ySlack = slack + 1e-5f * Math.abs(ld.y) * t1; // for rounding in the cell's entry and exit
-    for (int guard = this.columns + this.rows; guard >= 0; guard--) {
+    final boolean rising = ld.y > 0f;
+    // how long the ray stays within the slack of a side it crosses, clamped so that it stays finite
+    final float span = t1 - t0 + 1f;
+    final float nearX = stepX == 0 ? 0f : Math.min(span, slack / Math.abs(ld.x));
+    final float nearZ = stepZ == 0 ? 0f : Math.min(span, slack / Math.abs(ld.z));
+    final float pullX = 2f * slack * stepX;
+    final float pullZ = 2f * slack * stepZ;
+    // what the side the ray came in through adds: nothing for the first cell
+    float early = 0f;
+    float enterPullX = 0f;
+    float enterPullZ = 0f;
+    for (int guard = this.columns + this.rows + 4; guard >= 0; guard--) {
       final float exit = Math.min(nextX, nextZ);
-      // skip the cell if the ray passes entirely above or below its heights there
-      final float y0 = lo.y + ld.y * enter;
-      final float y1 = lo.y + ld.y * Math.min(exit, t1);
-      final int i = row * this.columns + col;
-      final float h00 = this.heights[i];
-      final float h10 = this.heights[i + 1];
-      final float h01 = this.heights[i + this.columns];
-      final float h11 = this.heights[i + this.columns + 1];
-      if (Math.min(y0, y1) <= Math.max(Math.max(h00, h10), Math.max(h01, h11)) + ySlack
-          && Math.max(y0, y1) >= Math.min(Math.min(h00, h10), Math.min(h01, h11)) - ySlack) {
-        final int t = 2 * (row * cellsPerRow + col);
-        for (int k = 0; k < 2; k++) {
-          final float dist = ShapeTests.rayTriangle(this, t + k, o, d, best);
-          if (dist >= 0f && dist <= best) {
-            best = dist;
-            bestTriangle = t + k;
-          }
+      final boolean last = exit >= t1;
+      final boolean leavesX = nextX < nextZ;
+      final float leave = last ? t1 : exit;
+      final float late = last ? 0f : leavesX ? nearX : nearZ;
+      final float exitPullX = !last && leavesX ? pullX : 0f;
+      final float exitPullZ = !last && !leavesX ? pullZ : 0f;
+      // The cell's heights are tested against the ray from a little before it enters to a little after it leaves:
+      // while the ray is within the slack of the side it crosses, it may still be in the cell on the other side.
+      final float y0 = lo.y + ld.y * (enter - early);
+      final float y1 = lo.y + ld.y * (leave + late);
+      final float yLo = (rising ? y0 : y1) - ySlack; // the ray's heights are monotonic along it
+      final float yHi = (rising ? y1 : y0) + ySlack;
+      // This cell, and the cells across the sides it does not cross that the ray passes within the slack of. The
+      // cells across the sides it does cross are the previous and the next cell of the walk, which test themselves,
+      // so the ends of the ray on those sides are pulled into the cell.
+      final float xa = lo.x + ld.x * enter + enterPullX;
+      final float xb = lo.x + ld.x * leave - exitPullX;
+      final float za = lo.z + ld.z * enter + enterPullZ;
+      final float zb = lo.z + ld.z * leave - exitPullZ;
+      final float west = col * sp + slack;
+      final float east = west + sp - 2f * slack;
+      final float south = row * sp + slack;
+      final float north = south + sp - 2f * slack;
+      final boolean nearWest = xa < west | xb < west;
+      final boolean nearEast = xa > east | xb > east;
+      final boolean nearSouth = za < south | zb < south;
+      final boolean nearNorth = za > north | zb > north;
+      if (!(nearWest | nearEast | nearSouth | nearNorth)) {
+        if (col >= 0 && row >= 0 && col < this.columns - 1 && row < this.rows - 1) {
+          testCell(col, row, yLo, yHi, o, d);
         }
+      } else {
+        testCells(nearWest ? col - 1 : col, nearEast ? col + 1 : col, nearSouth ? row - 1 : row,
+            nearNorth ? row + 1 : row, yLo, yHi, o, d);
       }
-      enter = exit;
-      if (bestTriangle >= 0 && best <= exit || exit > t1) {
+      if (last || this.bestTriangle >= 0 && this.best <= exit - late) {
         break;
       }
-      if (nextX < nextZ) {
+      enter = exit;
+      early = late;
+      enterPullX = exitPullX;
+      enterPullZ = exitPullZ;
+      if (leavesX) {
         col += stepX;
         nextX += deltaX;
-        if (col < 0 || col > this.columns - 2) {
+        if (col < -1 || col > this.columns - 1) {
           break;
         }
       } else {
         row += stepZ;
         nextZ += deltaZ;
-        if (row < 0 || row > this.rows - 2) {
+        if (row < -1 || row > this.rows - 1) {
           break;
         }
       }
     }
-    return bestTriangle < 0 ? null : new float[] { best, bestTriangle };
+    return this.bestTriangle < 0 ? null : new float[] { this.best, this.bestTriangle };
+  }
+
+  /** {@link #testCell} on the cells from column c0 to c1 and row r0 to r1 that are in the grid. */
+  private void testCells(int c0, int c1, int r0, int r1, float yLo, float yHi, Vector3f o, Vector3f d) {
+    for (int r = Math.max(r0, 0), rEnd = Math.min(r1, this.rows - 2); r <= rEnd; r++) {
+      for (int cc = Math.max(c0, 0), cEnd = Math.min(c1, this.columns - 2); cc <= cEnd; cc++) {
+        testCell(cc, r, yLo, yHi, o, d);
+      }
+    }
+  }
+
+  /** Tests both triangles of a cell, unless the ray's local heights there lie entirely above or below the cell. */
+  private void testCell(int col, int row, float yLo, float yHi, Vector3f o, Vector3f d) {
+    final int i = row * this.columns + col;
+    final float h00 = this.heights[i];
+    final float h10 = this.heights[i + 1];
+    final float h01 = this.heights[i + this.columns];
+    final float h11 = this.heights[i + this.columns + 1];
+    if (yLo <= Math.max(Math.max(h00, h10), Math.max(h01, h11))
+        && yHi >= Math.min(Math.min(h00, h10), Math.min(h01, h11))) {
+      final int t = 2 * (row * (this.columns - 1) + col);
+      testTriangle(t, o, d);
+      testTriangle(t + 1, o, d);
+    }
+  }
+
+  private void testTriangle(int t, Vector3f o, Vector3f d) {
+    final float dist = ShapeTests.rayTriangle(this, t, o, d, this.best);
+    if (dist >= 0f && dist <= this.best) {
+      this.best = dist;
+      this.bestTriangle = t;
+    }
   }
 
   @Override
