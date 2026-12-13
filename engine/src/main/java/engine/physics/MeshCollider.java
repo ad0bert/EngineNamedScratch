@@ -1,6 +1,5 @@
 package engine.physics;
 
-import org.joml.Matrix3f;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 
@@ -17,7 +16,8 @@ import engine.spatial.SpatialGrid;
  * faces, the side the mesh's normals point to) and ignore anything entirely behind them, which keeps bodies from being
  * caught on the back of a surface. Set {@link #twoSided} for thin, open geometry.
  */
-public class MeshCollider extends Collider {
+public class MeshCollider extends TriangleSurface {
+  /** Whether triangles push things out of both sides (for thin, open geometry); false by default. */
   public boolean twoSided;
 
   private final float[] local; // xyz per vertex
@@ -32,6 +32,7 @@ public class MeshCollider extends Collider {
   private float radius;
   private final Vector3f tmp = new Vector3f();
   private final float[] box = new float[6];
+  private final SpatialGrid.IntList found = new SpatialGrid.IntList();
 
   /** Uses the positions and triangle indices of render geometry. */
   public MeshCollider(MeshData data) {
@@ -108,21 +109,50 @@ public class MeshCollider extends Collider {
         + (this.box[5] - this.box[2]) * (this.box[5] - this.box[2]));
   }
 
+  @Override
+  boolean isTwoSided() {
+    return this.twoSided;
+  }
+
+  @Override
   void vertex(int triangle, int corner, Vector3f dest) {
     final int i = this.indices[triangle * 3 + corner] * 3;
     dest.set(this.world[i], this.world[i + 1], this.world[i + 2]);
   }
 
+  @Override
   void normal(int triangle, Vector3f dest) {
     dest.set(this.normals[triangle * 3], this.normals[triangle * 3 + 1], this.normals[triangle * 3 + 2]);
   }
 
-  /** Triangles whose boxes overlap the given world box (valid after {@link #refresh()}). */
+  /**
+   * Triangles whose boxes overlap the given world box (valid after {@link #refresh()}): the tree's leaves, less the
+   * triangles of a leaf that do not reach the box themselves (so a body gets the same triangles from a mesh as from a
+   * {@link HeightfieldCollider} of the same surface).
+   */
+  @Override
   void candidates(float minX, float minY, float minZ, float maxX, float maxY, float maxZ, SpatialGrid.IntList out) {
-    this.tree.query(minX, minY, minZ, maxX, maxY, maxZ, out);
+    final var found = this.found;
+    found.clear();
+    this.tree.query(minX, minY, minZ, maxX, maxY, maxZ, found);
+    final float[] w = this.world;
+    for (int k = 0; k < found.size(); k++) {
+      final int t = found.get(k);
+      final int a = this.indices[t * 3] * 3;
+      final int b = this.indices[t * 3 + 1] * 3;
+      final int c = this.indices[t * 3 + 2] * 3;
+      if (Math.min(w[a], Math.min(w[b], w[c])) <= maxX && Math.max(w[a], Math.max(w[b], w[c])) >= minX
+          && Math.min(w[a + 1], Math.min(w[b + 1], w[c + 1])) <= maxY
+          && Math.max(w[a + 1], Math.max(w[b + 1], w[c + 1])) >= minY
+          && Math.min(w[a + 2], Math.min(w[b + 2], w[c + 2])) <= maxZ
+          && Math.max(w[a + 2], Math.max(w[b + 2], w[c + 2])) >= minZ) {
+        out.add(t);
+      }
+    }
   }
 
   /** Nearest triangle hit by the ray (normalized direction) within {@code maxDistance}: {distance, triangle} or null. */
+  @Override
   float[] ray(Vector3f o, Vector3f d, float maxDistance) {
     final float[] best = { maxDistance, -1f };
     this.tree.ray(o.x, o.y, o.z, d.x, d.y, d.z, maxDistance, (t, max) -> {
@@ -159,22 +189,8 @@ public class MeshCollider extends Collider {
   }
 
   @Override
-  float cachedInnerRadius() {
-    return 0f; // a surface has no inside
-  }
-
-  @Override
   Matrix4f cachedMatrix() {
     return this.matrix;
-  }
-
-  @Override
-  float cachedVolume() {
-    return 0f; // not part of a body's mass
-  }
-
-  @Override
-  void addCachedInertia(float mass, Matrix3f dest) {
   }
 
   /** The local vertex positions (xyz per vertex) the collider was made from; do not modify. */

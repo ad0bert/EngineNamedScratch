@@ -121,6 +121,7 @@ public class PhysicsSystem implements ISystem {
   private List<Collider> colliders;
   private final SpatialGrid.CellVisitor cellPairs = this::visitCell;
   private final SpatialGrid.IntList triangles = new SpatialGrid.IntList();
+  private int[] sortedTriangles = new int[16];
   private final LongSet jointPairs = new LongSet();
   private final List<Joint> activeJoints = new ArrayList<>();
 
@@ -148,7 +149,10 @@ public class PhysicsSystem implements ISystem {
     private Rigidbody rb;
     private boolean hit;
     private long key;
-    /** Triangle of a {@link MeshCollider} side, or -1: pairs with a mesh are split into one pair per triangle. */
+    /**
+     * Triangle of a {@link TriangleSurface} side (mesh or heightfield), or -1: pairs with a surface are split into one
+     * pair per triangle.
+     */
     private int tri = -1;
 
     private final Narrowphase.Contact manifold = new Narrowphase.Contact();
@@ -807,8 +811,9 @@ public class PhysicsSystem implements ISystem {
     final int n = this.pairs.size();
     for (int i = 0; i < n; i++) {
       final var p = this.pairs.get(i);
-      final MeshCollider mesh = p.b instanceof MeshCollider mb ? mb : p.a instanceof MeshCollider ma ? ma : null;
-      if (mesh == null || p.a instanceof MeshCollider && p.b instanceof MeshCollider) {
+      final TriangleSurface mesh = p.b instanceof TriangleSurface mb ? mb
+          : p.a instanceof TriangleSurface ma ? ma : null;
+      if (mesh == null || p.a instanceof TriangleSurface && p.b instanceof TriangleSurface) {
         continue;
       }
       final var other = mesh == p.b ? p.a : p.b;
@@ -817,8 +822,18 @@ public class PhysicsSystem implements ISystem {
       this.triangles.clear();
       mesh.candidates(this.tmpCenter.x - r, this.tmpCenter.y - r, this.tmpCenter.z - r, this.tmpCenter.x + r,
           this.tmpCenter.y + r, this.tmpCenter.z + r, this.triangles);
+      // in triangle order, so that the solver sees the same surface the same way however it was looked up (a mesh's
+      // tree or a heightfield's grid)
+      final int found = this.triangles.size();
+      if (this.sortedTriangles.length < found) {
+        this.sortedTriangles = new int[Math.max(found, 2 * this.sortedTriangles.length)];
+      }
+      for (int k = 0; k < found; k++) {
+        this.sortedTriangles[k] = this.triangles.get(k);
+      }
+      java.util.Arrays.sort(this.sortedTriangles, 0, found);
       p.tri = -2; // marks the original pair: removed below unless a triangle reuses it
-      for (int k = 0; k < this.triangles.size(); k++) {
+      for (int k = 0; k < found; k++) {
         final var q = k == 0 ? p
             : this.sparePairs.isEmpty() ? new Pair() : this.sparePairs.remove(this.sparePairs.size() - 1);
         q.a = p.a;
@@ -826,7 +841,7 @@ public class PhysicsSystem implements ISystem {
         q.ra = p.ra;
         q.rb = p.rb;
         q.hit = false;
-        q.tri = this.triangles.get(k);
+        q.tri = this.sortedTriangles[k];
         q.key = ContactCache.key(p.a, p.b) ^ (q.tri + 1L) * 0x9E3779B97F4A7C15L;
         if (k > 0) {
           this.pairs.add(q);

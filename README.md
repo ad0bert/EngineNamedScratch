@@ -266,6 +266,32 @@ vec4 w = texture(uSplat, splatUv);                                            //
 `lib/lighting.glsl` has 9 engine textures, so it can sample 7 of its own within the 16 per shader stage GL 3.3
 promises; with `lib/surface.glsl` it has 15 and room for one.
 
+### Heightfield colliders
+
+A `HeightfieldCollider` is terrain physics that keeps only the heights: `columns` samples along local X and `rows`
+along local Z, `spacing` metres apart, the first at the entity's origin, row by row as in `Heightfield`. It gives the
+same surface as a `MeshCollider` over `Terrain.chunkMesh` (two triangles per cell, split from (c, r) to
+(c + 1, r + 1)), so rigidbodies rest on it and raycasts, overlaps, sphere and capsule casts and `CharacterController`s
+work on it the same way, but a 513 x 513 field takes about 1 MB instead of about 65 MB with the mesh's vertices,
+indices and bounding tree. Queries find their cells from the grid: a ray walks the cells under it. It is one-sided
+(solid from above, +Y in the entity's space), for static entities; the entity may be moved, turned and scaled.
+
+```java
+var field = Heightfield.generate(257, 257, 2f, (x, z) -> 30f * Heightfield.fbm(x, z, 0.004f, 5, 7L));
+float[] heights = new float[field.columns() * field.rows()];
+for (int r = 0; r < field.rows(); r++) {
+  for (int c = 0; c < field.columns(); c++) {
+    heights[r * field.columns() + c] = field.sample(c, r);
+  }
+}
+var ground = new Entity("ground");
+ground.add(new HeightfieldCollider(field.columns(), field.rows(), field.spacing(), heights));
+scene.add(ground);
+```
+
+`Terrain.build` still adds `MeshCollider`s to its chunks (set `Settings.colliders = false` and add a heightfield
+collider as above instead), and `NavGrid` does not bake heightfield colliders yet (see Known limitations).
+
 ### Structuring a game
 
 ```java
@@ -639,7 +665,8 @@ and movement, lag compensation and security, and `docs/design/networking.md` for
   by their size.
 - **Physics:** box, sphere, capsule and cylinder colliders, convex hulls of point clouds (quickhull with a vertex
   cap, the solid's own mass and inertia; contacts with any other shape through GJK/EPA and clipped face manifolds),
-  triangle-mesh colliders for static or kinematic level geometry (BVH, one- or two-sided), compound bodies (several
+  triangle-mesh colliders for static or kinematic level geometry (BVH, one- or two-sided), heightfield colliders for
+  terrain (only the heights are kept, the same surface as the terrain's mesh), compound bodies (several
   colliders on one rigidbody, with the combined centre of mass and inertia), rigidbodies (gravity, restitution,
   friction, rotation, kinematic bodies), ball (with swing cone and twist limits, for ragdolls), hinge (with motor and
   angle limits that can bounce or give) and distance (rod, rope, range) joints that can break, continuous collision for fast bodies (`Rigidbody.continuous`),
@@ -773,7 +800,7 @@ How it works:
 | `engine.net` | `NetServer`, `NetClient`, `Connection` (reliable and unreliable messages over UDP), `NetConfig` (encryption, password), `NetListener`, `ConnectionFilter`, `DisconnectReason`, `BitWriter`/`BitReader`, `Quantize`, `Transport` with `UdpTransport` and `LoopbackNetwork` (with an `Interceptor` for tests) |
 | `engine.net.replication` | `ServerReplication` (host) and `ClientReplication` (clients): spawning by type with `Spawner`, `NetworkIdentity`, snapshots of transforms and `NetState`s, interpolation, RPCs (`RpcHandler`); prediction with `InputCommand` (`StandardCommand`, or the game's own with a `CommandCodec`), `CommandSource`/`ActionCommandSource` and a `PredictedMotor` (`CharacterMotor`, or the game's own); `CopyHook`s for copies; `WorldSpace` and `teleported`; `RelevanceFilter`; lag compensation (`raycastAsSeenBy`) |
 | `engine.messaging` | Thread-safe message queues (`send` is immediate, `post` is delivered on the next update) |
-| `engine.physics` | `Rigidbody`, `BoxCollider`, `SphereCollider`, `CapsuleCollider`, `CylinderCollider`, `ConvexHullCollider`, `MeshCollider`, `BallJoint`/`HingeJoint`/`DistanceJoint`, `Narrowphase`, `ShapeTests`, `ConvexTests` (GJK/EPA), `CharacterController`, `ShapeCast`, `PhysicsSystem` (+ ray, shape casts, overlaps, layers) |
+| `engine.physics` | `Rigidbody`, `BoxCollider`, `SphereCollider`, `CapsuleCollider`, `CylinderCollider`, `ConvexHullCollider`, `MeshCollider`, `HeightfieldCollider`, `BallJoint`/`HingeJoint`/`DistanceJoint`, `Narrowphase`, `ShapeTests`, `ConvexTests` (GJK/EPA), `CharacterController`, `ShapeCast`, `PhysicsSystem` (+ ray, shape casts, overlaps, layers) |
 | `engine.terrain` | `Heightfield` (heights, interpolation, normals, noise, images), `Terrain` (chunk meshes, levels, colliders, splat layers), `SplatMap`/`SplatRule` (layer weights by height and slope) |
 | `engine.navigation` | `NavGrid` (baked walkable grid, A*, path straightening, blocking, connected regions and `isReachable`), `NavAgent` (path following, local avoidance between agents) |
 | `engine.debug` | `DebugOverlay` (F3 text and frame graph) with `DebugOverlayPlugin`, `Profiler` |
@@ -832,8 +859,11 @@ or `engine.audio().play(clip, position)` for one-shots. Animation: `entity.add(n
 - Terrain splatting blends at most four layers with one colour texture each: no normal or roughness maps per layer,
   no triplanar mapping (steep slopes stretch the layers), and every chunk of a terrain shares one material. More
   needs a shader of your own (see Terrain splatting). Terrain chunks are generated meshes without resource keys, so scene files leave them out: build the terrain again
-  when loading. Its colliders are triangle meshes (no dedicated heightfield shape), which costs more memory than the
-  heights themselves.
+  when loading. `Terrain.build` still gives its chunks triangle-mesh colliders, which cost more memory than the
+  heights; a `HeightfieldCollider` keeps only the heights, but `Terrain.build` does not use it yet and `NavGrid` does
+  not bake it yet (it bakes mesh colliders only). A heightfield collider has no holes, no per-cell materials, no
+  changing of heights after it is made, is not saved in scene files, belongs on static entities (not on moving
+  rigidbodies) and never collides with a mesh or another heightfield.
 - Navigation grids are 2.5D: walkable heights are sampled at cell centres (a cell is walkable if its centre is and
   the agent fits there), so narrow gaps smaller than a cell may close, and jumps or drops are not links in the graph.
   Baking is synchronous and costs about a millisecond per 10 cells (1.6 s for the demo's 120 x 120 cells in the CI
