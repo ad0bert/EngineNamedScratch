@@ -3,6 +3,7 @@ package engine.terrain;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -10,9 +11,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import org.junit.jupiter.api.Test;
 
@@ -23,7 +28,9 @@ import engine.render.ImageData;
 import engine.render.Material;
 import engine.render.MeshData;
 import engine.render.MeshRenderer;
+import engine.render.NullRenderBackend;
 import engine.render.RenderBackend;
+import engine.render.ShaderParams;
 import engine.render.TextureOptions;
 import engine.resources.ResourceManager;
 
@@ -103,11 +110,17 @@ class TerrainSplatTest {
 
     final var chunks = scene.components(MeshRenderer.class);
     assertEquals(6, chunks.size());
+    final var drawn = chunks.get(0).material;
+    assertNotSame(material, drawn, "a copy of the material");
     for (final var chunk : chunks) {
-      assertSame(material, chunk.material);
+      assertSame(drawn, chunk.material, "every chunk shares the copy");
       assertEquals(Terrain.SPLAT_SHADER, chunk.material.fragmentShader);
       assertNull(chunk.material.vertexShader, "the engine's vertex shader");
     }
+    assertTrue(drawn.pbr, "the copy keeps the material's settings");
+    assertEquals(0.9f, drawn.roughness);
+    assertNull(material.fragmentShader, "the caller's material is not changed");
+    assertTrue(material.params.isEmpty());
     // one texture made: the splat map, of these rules, as clamped data without mipmaps
     assertEquals(1, this.created.size());
     final var map = this.created.get(0);
@@ -120,7 +133,7 @@ class TerrainSplatTest {
     assertEquals(field.rows(), map.image().height());
     assertArrayEquals(expected.rgba(), map.image().rgba());
 
-    final var p = material.params;
+    final var p = drawn.params;
     assertSame(map.texture(), p.get(Terrain.SPLAT_MAP_PARAM));
     assertSame(grass, p.get("uLayer0"));
     assertSame(rock, p.get("uLayer1"));
@@ -161,6 +174,147 @@ class TerrainSplatTest {
     assertThrows(IllegalArgumentException.class,
         () -> Terrain.build(scene, resources(), hills(), new Material(), settings, "empty"));
     assertTrue(scene.entities().isEmpty(), "nothing added on failure");
+  }
+
+  // --- #68: terrains sharing a material ---
+
+  /** The material's public fields, vectors and params as text and textures by identity, to compare before/after. */
+  private static Map<String, Object> snapshot(Material m) throws IllegalAccessException {
+    final Map<String, Object> out = new LinkedHashMap<>();
+    for (final Field f : Material.class.getFields()) {
+      if (Modifier.isStatic(f.getModifiers())) {
+        continue;
+      }
+      final Object v = f.get(m);
+      if (v instanceof ShaderParams params) {
+        params.forEach((k, pv) -> out.put("params." + k, pv instanceof GpuTexture ? pv : String.valueOf(pv)));
+        out.put("params.size", params.size());
+      } else {
+        out.put(f.getName(), v instanceof GpuTexture || v == null ? v : String.valueOf(v));
+      }
+    }
+    return out;
+  }
+
+  @Test
+  void terrainsSharingAMaterialEachKeepTheirOwnSplatMap() throws IllegalAccessException {
+    final var res = resources();
+    final var scene = new Scene();
+    final var fieldA = Heightfield.generate(17, 17, 1f, (x, z) -> 3f * Heightfield.fbm(x, z, 0.1f, 3, 1L));
+    final var fieldB = Heightfield.generate(33, 9, 2f, (x, z) -> 0.8f * x);
+    final var grass = texture();
+    final var rock = texture();
+    final var settings = new Terrain.Settings();
+    settings.chunkCells = 8;
+    settings.splat = new Terrain.Splat().layer(grass, GRASS).layer(rock, ROCK);
+    final var shared = new Material().pbr(0f, 0.8f).color(0.9f, 0.8f, 0.7f, 1f);
+    shared.params.set("uMine", 2.5f).set("uTint", new org.joml.Vector3f(1f, 2f, 3f));
+    final var before = snapshot(shared);
+    final var a = Terrain.build(scene, res, fieldA, shared, settings, "a");
+    final var b = Terrain.build(scene, res, fieldB, shared, settings, "b");
+    scene.flush();
+
+    assertEquals(before, snapshot(shared), "the caller's material is not modified");
+    assertEquals(2, this.created.size(), "one splat map per terrain");
+    final var mapA = this.created.get(0);
+    final var mapB = this.created.get(1);
+    assertEquals(17, mapA.image().width());
+    assertEquals(17, mapA.image().height());
+    assertEquals(33, mapB.image().width());
+    assertEquals(9, mapB.image().height());
+
+    int chunksA = 0;
+    int chunksB = 0;
+    for (final var chunk : scene.components(MeshRenderer.class)) {
+      final var root = chunk.entity().transform().parent();
+      final boolean isA = root == a.transform();
+      assertTrue(isA || root == b.transform());
+      final var expectedMap = isA ? mapA : mapB;
+      final var field = isA ? fieldA : fieldB;
+      final var m = chunk.material;
+      assertNotSame(shared, m);
+      assertEquals(Terrain.SPLAT_SHADER, m.fragmentShader);
+      assertSame(expectedMap.texture(), m.params.get(Terrain.SPLAT_MAP_PARAM), chunk.entity().name());
+      assertEquals(field.columns(), m.params.get("uColumns"));
+      assertEquals(field.rows(), m.params.get("uRows"));
+      assertEquals(field.spacing(), m.params.get("uSpacing"));
+      assertSame(grass, m.params.get("uLayer0"));
+      assertSame(rock, m.params.get("uLayer1"));
+      assertEquals(2.5f, m.params.get("uMine"), "the material's own params are kept");
+      assertEquals(new org.joml.Vector3f(1f, 2f, 3f), m.params.get("uTint"));
+      assertNotSame(shared.params.get("uTint"), m.params.get("uTint"), "vectors are copied, not shared");
+      assertTrue(m.pbr);
+      assertEquals(0.8f, m.roughness);
+      assertEquals(new org.joml.Vector4f(0.9f, 0.8f, 0.7f, 1f), m.color);
+      if (isA) {
+        chunksA++;
+      } else {
+        chunksB++;
+      }
+    }
+    assertEquals(4, chunksA, "16 x 16 cells in chunks of 8");
+    assertEquals(4, chunksB, "32 x 8 cells in chunks of 8");
+  }
+
+  @Test
+  void theCopyHasEverySettingOfTheMaterial() throws IllegalAccessException {
+    final var source = new Material();
+    int n = 0;
+    for (final Field f : Material.class.getFields()) {
+      if (Modifier.isStatic(f.getModifiers()) || f.getName().equals("sortKey")) {
+        continue;
+      }
+      n++;
+      final Class<?> t = f.getType();
+      final Object v = f.get(source);
+      if (t == float.class) {
+        f.setFloat(source, 0.125f * n);
+      } else if (t == boolean.class) {
+        f.setBoolean(source, !f.getBoolean(source));
+      } else if (t == String.class) {
+        f.set(source, "shaders/x" + n + ".glsl");
+      } else if (t == GpuTexture.class) {
+        f.set(source, texture());
+      } else if (v instanceof org.joml.Vector2f vec) {
+        vec.set(n, n + 0.5f);
+      } else if (v instanceof org.joml.Vector3f vec) {
+        vec.set(n, n + 0.5f, n + 0.25f);
+      } else if (v instanceof org.joml.Vector4f vec) {
+        vec.set(n, n + 0.5f, n + 0.25f, 0.75f);
+      } else if (v instanceof ShaderParams params) {
+        params.set("uF", 1f).set("uI", 2).set("uT", texture()).set("uM", new org.joml.Matrix4f().scale(2f))
+            .set("uV2", new org.joml.Vector2f(1f, 2f)).set("uV4", new org.joml.Vector4f(1f, 2f, 3f, 4f));
+      } else {
+        throw new AssertionError("a Material field the copy test does not know: " + f + "; copy it in Terrain.copy");
+      }
+    }
+    final var copy = Terrain.copy(source);
+    final var expected = snapshot(source);
+    final var actual = snapshot(copy);
+    expected.remove("sortKey");
+    actual.remove("sortKey");
+    assertEquals(expected, actual);
+    assertNotSame(source.color, copy.color);
+    assertNotSame(source.params, copy.params);
+  }
+
+  @Test
+  void nullMaterialOrOptionsNameTheParameter() {
+    final var settings = new Terrain.Settings();
+    settings.splat = new Terrain.Splat().layer(texture(), GRASS);
+    final var scene = new Scene();
+    final var e = assertThrows(NullPointerException.class,
+        () -> Terrain.build(scene, resources(), hills(), null, settings, "nothing"));
+    assertEquals("material", e.getMessage());
+    assertTrue(scene.entities().isEmpty(), "nothing added on failure");
+
+    final var image = new ImageData(1, 1, new byte[4]);
+    final var backend = new NullRenderBackend();
+    final var res = new ResourceManager(backend);
+    assertEquals("options", assertThrows(NullPointerException.class, () -> res.texture("k", image, null))
+        .getMessage());
+    assertEquals("options", assertThrows(NullPointerException.class,
+        () -> backend.createTexture(image, (TextureOptions) null)).getMessage());
   }
 
   // --- criterion 4: the shader's formula, on the CPU ---
