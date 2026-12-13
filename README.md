@@ -679,7 +679,7 @@ and movement, lag compensation and security, and `docs/design/networking.md` for
   e.g. by another capsule); neighbours come from buckets, not an all-pairs loop.
   Avoidance is per `NavGrid`: agents on different grids ignore each other. Agents sent to the same spot gather
   round it: one that comes within `stopDistance` of an agent that already arrived there has arrived too, instead of
-  circling it. An agent stuck among agents that stand still plans a short detour round them on a fine lattice (every
+  circling it (also before the last waypoint of its path, when it can walk straight to the path's end from there). An agent stuck among agents that stand still plans a short detour round them on a fine lattice (every
   straight leg is checked against each cell it crosses, so it does not cut the corner of a wall's margin, and it
   never ends behind a wall it cannot see its path through), and one leaving a group it gathered with that is shut
   in asks the agents of that group in its way to step aside (a little, staying arrived); newcomers never make a group
