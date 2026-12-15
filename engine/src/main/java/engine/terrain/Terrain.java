@@ -10,6 +10,7 @@ import org.joml.Vector3f;
 
 import engine.ecs.Entity;
 import engine.ecs.Scene;
+import engine.physics.HeightfieldCollider;
 import engine.physics.MeshCollider;
 import engine.render.GpuTexture;
 import engine.render.Material;
@@ -20,11 +21,13 @@ import engine.resources.ResourceManager;
 
 /**
  * Turns a {@link Heightfield} into entities: square chunks (children of one root) with a mesh each, coarser meshes for
- * the distance (every second, fourth... sample) and a {@link MeshCollider} at full detail, so bodies, casts,
- * character controllers and navigation grids treat it like any other ground. Chunks have skirts (a strip hanging
- * down from their edges) that hide the cracks where chunks of different detail meet. Normals are smooth (from the
- * heights around each sample); uvs are in metres divided by {@link Settings#textureSize}, so a tiling texture
- * repeats evenly.
+ * the distance (every second, fourth... sample) and a {@link HeightfieldCollider} at full detail (made by
+ * {@link Heightfield#collider(int, int, int, int)}), so bodies, casts, character controllers and navigation grids treat
+ * it like any other ground. For a {@link MeshCollider} instead, turn {@link Settings#colliders} off and add
+ * {@code new MeshCollider(chunkMesh(field, c0, r0, w, d, 1, textureSize, 0f))} to each chunk yourself. Chunks have
+ * skirts (a strip hanging down from their edges) that hide the cracks where chunks of different detail meet. Normals
+ * are smooth (from the heights around each sample); uvs are in metres divided by {@link Settings#textureSize}, so a
+ * tiling texture repeats evenly.
  *
  * <p>
  * <b>Splatting.</b> With {@link Settings#splat} set, the terrain is drawn with the built-in splat shader
@@ -98,7 +101,7 @@ public final class Terrain {
     public float textureSize = 4f;
     /** How far the skirts hang below the edges, in metres. */
     public float skirtDepth = 2f;
-    /** Give the chunks colliders. */
+    /** Give each chunk a {@link HeightfieldCollider} of its cells (sharing the edge samples with its neighbours). */
     public boolean colliders = true;
     /** Chunks are static geometry (culled through the grid). */
     public boolean staticGeometry = true;
@@ -160,8 +163,7 @@ public final class Terrain {
         }
         renderer.setStaticGeometry(settings.staticGeometry);
         if (settings.colliders) {
-          final var surface = chunkMesh(field, c0, r0, w, d, 1, settings.textureSize, 0f);
-          chunk.add(new MeshCollider(positions(surface), surface.indices()));
+          chunk.add(field.collider(c0, r0, w, d));
         }
         scene.add(chunk);
       }
@@ -259,14 +261,5 @@ public final class Terrain {
       prevTop = top;
       prevFoot = footIndex;
     }
-  }
-
-  private static float[] positions(MeshData data) {
-    final int n = data.vertices().length / MeshData.FLOATS_PER_VERTEX;
-    final float[] p = new float[n * 3];
-    for (int v = 0; v < n; v++) {
-      System.arraycopy(data.vertices(), v * MeshData.FLOATS_PER_VERTEX, p, v * 3, 3);
-    }
-    return p;
   }
 }

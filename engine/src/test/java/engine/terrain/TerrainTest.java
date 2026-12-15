@@ -11,6 +11,7 @@ import engine.ecs.Entity;
 import engine.ecs.Scene;
 import engine.messaging.MessageService;
 import engine.physics.BoxCollider;
+import engine.physics.HeightfieldCollider;
 import engine.physics.MeshCollider;
 import engine.physics.PhysicsSystem;
 import engine.physics.Rigidbody;
@@ -145,13 +146,19 @@ class TerrainTest {
     // 40 x 24 cells in 16-cell chunks: 3 x 2 chunks, the last column 8 wide, the last row 8 deep
     final var chunks = scene.components(MeshRenderer.class);
     assertEquals(6, chunks.size());
-    assertEquals(6, scene.components(MeshCollider.class).size());
+    assertEquals(6, scene.components(HeightfieldCollider.class).size());
+    assertEquals(0, scene.components(MeshCollider.class).size(), "heightfield colliders, no meshes");
     final var first = scene.entities().stream().filter(e -> e.name().equals("hills-0-0")).findFirst().get();
     assertEquals(2, first.get(MeshRenderer.class).lodCount());
     assertEquals(40f, first.get(MeshRenderer.class).lodDistance(0));
     assertEquals(80f, first.get(MeshRenderer.class).lodDistance(1));
     final var corner = scene.entities().stream().filter(e -> e.name().equals("hills-2-1")).findFirst().get();
     assertEquals(2, corner.get(MeshRenderer.class).lodCount(), "8 cells still take steps of 4");
+    final var cornerCollider = corner.get(HeightfieldCollider.class);
+    assertEquals(9, cornerCollider.columns(), "8 cells, 9 samples");
+    assertEquals(9, cornerCollider.rows());
+    assertEquals(field.sample(32, 16), cornerCollider.height(0, 0), "the chunk's first sample");
+    assertEquals(field.sample(40, 24), cornerCollider.height(8, 8), "the field's last sample");
     assertThrows(IllegalArgumentException.class, () -> {
       settings.chunkCells = 6;
       Terrain.build(scene, res, field, new Material(), settings, "bad");

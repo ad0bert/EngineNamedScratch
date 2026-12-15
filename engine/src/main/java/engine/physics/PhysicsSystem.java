@@ -51,6 +51,13 @@ public class PhysicsSystem implements ISystem {
   /** Bounding spheres are grown by this much so near-touching pairs reach the narrowphase. */
   private static final float PAIR_MARGIN = 0.05f;
   /**
+   * How far a collider larger than a grid cell may have moved since the grid was built (the last step or
+   * {@link #syncQueries}) and still be found by {@link #raycast}, {@link #overlapSphere} and {@link #overlapCapsule}
+   * without a {@code syncQueries}: those queries skip the large colliders whose bounds, as the grid has them, are
+   * farther than this from the query.
+   */
+  private static final float LARGE_MOVE_SLACK = 1f;
+  /**
    * Shapes closer than this are solved as speculative contacts: they may approach until they touch but not further.
    * Keeps a resting contact (and its warm-start impulses) alive through tiny bounces.
    */
@@ -759,7 +766,8 @@ public class PhysicsSystem implements ISystem {
   /**
    * Makes {@link #raycast} and {@link #overlapSphere} see every collider where it is now. Queries normally use the
    * broadphase grid of the last step; call this after moving colliders by code (or adding them) when a query must
-   * see the change before the next step. Costs about as much as the broadphase part of a step.
+   * see the change before the next step (a collider larger than a grid cell is still found after moves of up to a
+   * metre). Costs about as much as the broadphase part of a step.
    */
   public void syncQueries(Scene scene) {
     indexColliders(scene.components(Collider.class));
@@ -1567,7 +1575,10 @@ public class PhysicsSystem implements ISystem {
       final int stamp = nextQueryStamp();
       final var large = this.grid.large();
       for (int k = 0; k < large.size(); k++) {
-        testOnce(q, large.get(k), stamp);
+        final int index = large.get(k);
+        if (!indexedBoundsMissRay(index, q)) {
+          testOnce(q, index, stamp);
+        }
       }
       walkGrid(q, stamp);
     }
@@ -1692,14 +1703,17 @@ public class PhysicsSystem implements ISystem {
     }
 
     void test(Collider c) {
-      if (this.accept != null ? !this.accept.test(c)
-          : c.trigger || c.entity() == this.skip || (this.mask & c.layerBit()) == 0) {
+      if (this.accept == null && (c.trigger || c.entity() == this.skip || (this.mask & c.layerBit()) == 0)) {
         return;
       }
-      c.worldCenter(this.bounds.c());
-      this.bounds.r = c.boundingRadius() + this.inflate;
+      c.refresh();
+      c.cachedCenter(this.bounds.c());
+      this.bounds.r = c.cachedRadius() + this.inflate;
       if (Narrowphase.raySphere(this.bounds, this.origin, this.dir, this.best) == null) {
-        return; // cheap reject against the bounding sphere
+        return; // cheap reject against the bounding sphere, before the (perhaps costly) filter
+      }
+      if (this.accept != null && !this.accept.test(c)) {
+        return;
       }
       final var r = this.inflate > 0f ? Narrowphase.sweepSphere(c, this.origin, this.dir, this.best, this.inflate)
           : Narrowphase.ray(c, this.origin, this.dir, this.best);
@@ -1846,9 +1860,49 @@ public class PhysicsSystem implements ISystem {
         center.y + reach, center.z + reach, visitor);
     final var large = this.grid.large();
     for (int k = 0; k < large.size(); k++) {
-      overlapOnce(large.get(k), stamp, s, accept, out);
+      final int index = large.get(k);
+      if (!indexedBoundsMissSphere(index, center, reach)) {
+        overlapOnce(index, stamp, s, accept, out);
+      }
     }
     return out;
+  }
+
+  /*
+   * The large colliders (bigger than a grid cell) are not in the grid's cells but in one list that every query walks.
+   * Like the grid's cells, these checks use the bounds of the last step or syncQueries, grown by LARGE_MOVE_SLACK, so
+   * that a query does not have to recompute the world shape of every large collider in the level to skip it.
+   */
+
+  /** True if the ray of {@code q} (up to its nearest hit so far) misses the indexed bounds of collider {@code i}. */
+  private boolean indexedBoundsMissRay(int i, RayQuery q) {
+    final float r = this.radius[i] + LARGE_MOVE_SLACK + q.inflate;
+    final float ox = this.cx[i] - q.origin.x;
+    final float oy = this.cy[i] - q.origin.y;
+    final float oz = this.cz[i] - q.origin.z;
+    final float t = Math.max(0f, Math.min(q.best, ox * q.dir.x + oy * q.dir.y + oz * q.dir.z));
+    final float dx = ox - q.dir.x * t;
+    final float dy = oy - q.dir.y * t;
+    final float dz = oz - q.dir.z * t;
+    return dx * dx + dy * dy + dz * dz > r * r;
+  }
+
+  /** True if the box misses the indexed bounds of collider {@code i}. */
+  private boolean indexedBoundsMissBox(int i, float x0, float y0, float z0, float x1, float y1, float z1) {
+    final float r = this.radius[i] + LARGE_MOVE_SLACK;
+    final float dx = Math.max(0f, Math.max(x0 - this.cx[i], this.cx[i] - x1));
+    final float dy = Math.max(0f, Math.max(y0 - this.cy[i], this.cy[i] - y1));
+    final float dz = Math.max(0f, Math.max(z0 - this.cz[i], this.cz[i] - z1));
+    return dx * dx + dy * dy + dz * dz > r * r;
+  }
+
+  /** True if the sphere of {@code reach} round {@code p} misses the indexed bounds of collider {@code i}. */
+  private boolean indexedBoundsMissSphere(int i, Vector3f p, float reach) {
+    final float r = this.radius[i] + LARGE_MOVE_SLACK + reach;
+    final float dx = this.cx[i] - p.x;
+    final float dy = this.cy[i] - p.y;
+    final float dz = this.cz[i] - p.z;
+    return dx * dx + dy * dy + dz * dz > r * r;
   }
 
   private void overlapOnce(int index, int stamp, Narrowphase.Sphere s, Predicate<Collider> accept,
@@ -1861,6 +1915,31 @@ public class PhysicsSystem implements ISystem {
     if (accept.test(c) && Narrowphase.overlapsSphere(c, s)) {
       out.add(c);
     }
+  }
+
+  private final Vector3f boundsCenter = new Vector3f();
+
+  /**
+   * True if the collider's bounding sphere, as it is now, is farther than {@code radius} from the segment
+   * {@code a}-{@code b}: then no shape within {@code radius} of the segment can touch it. A cheap early-out for
+   * {@link #overlapCapsule} (which tests every large collider), before its filter and exact test.
+   */
+  private boolean apart(Collider c, Vector3f a, Vector3f b, float radius) {
+    c.refresh();
+    c.cachedCenter(this.boundsCenter);
+    final var p = this.boundsCenter;
+    final float abx = b.x - a.x;
+    final float aby = b.y - a.y;
+    final float abz = b.z - a.z;
+    final float len2 = abx * abx + aby * aby + abz * abz;
+    float t = len2 > 0f ? ((p.x - a.x) * abx + (p.y - a.y) * aby + (p.z - a.z) * abz) / len2 : 0f;
+    t = Math.max(0f, Math.min(1f, t));
+    final float dx = p.x - (a.x + abx * t);
+    final float dy = p.y - (a.y + aby * t);
+    final float dz = p.z - (a.z + abz * t);
+    final float reach = c.cachedRadius() + radius;
+    final float limit = reach + 1e-4f + 1e-4f * reach; // touching counts; keep clear of rounding
+    return dx * dx + dy * dy + dz * dz > limit * limit;
   }
 
   /**
@@ -1912,7 +1991,7 @@ public class PhysicsSystem implements ISystem {
     collect(scene.components(Collider.class), Math.min(a.x, b.x) + Math.min(0f, ex) - r,
         Math.min(a.y, b.y) + Math.min(0f, ey) - r, Math.min(a.z, b.z) + Math.min(0f, ez) - r,
         Math.max(a.x, b.x) + Math.max(0f, ex) + r, Math.max(a.y, b.y) + Math.max(0f, ey) + r,
-        Math.max(a.z, b.z) + Math.max(0f, ez) + r, found);
+        Math.max(a.z, b.z) + Math.max(0f, ez) + r, found, false);
     for (int i = 0; i < found.size(); i++) {
       final var c = found.get(i);
       if (c.isEnabled() && accept.test(c)) {
@@ -1927,12 +2006,14 @@ public class PhysicsSystem implements ISystem {
   public List<Collider> overlapCapsule(Scene scene, Vector3f a, Vector3f b, float radius,
       Predicate<Collider> accept) {
     final List<Collider> out = new ArrayList<>();
-    near(scene, a, b, radius, this.candidates);
+    final float r = radius + PAIR_MARGIN;
+    collect(scene.components(Collider.class), Math.min(a.x, b.x) - r, Math.min(a.y, b.y) - r, Math.min(a.z, b.z) - r,
+        Math.max(a.x, b.x) + r, Math.max(a.y, b.y) + r, Math.max(a.z, b.z) + r, this.candidates, true);
     final var cast = this.shapeCast;
     cast.reset(a, b, radius, 0f);
     for (int i = 0; i < this.candidates.size(); i++) {
       final var c = this.candidates.get(i);
-      if (c.isEnabled() && accept.test(c) && cast.overlaps(c)) {
+      if (c.isEnabled() && !apart(c, a, b, radius) && accept.test(c) && cast.overlaps(c)) {
         out.add(c);
       }
     }
@@ -1944,7 +2025,7 @@ public class PhysicsSystem implements ISystem {
   void near(Scene scene, Vector3f a, Vector3f b, float radius, List<Collider> out) {
     final float r = radius + PAIR_MARGIN;
     collect(scene.components(Collider.class), Math.min(a.x, b.x) - r, Math.min(a.y, b.y) - r,
-        Math.min(a.z, b.z) - r, Math.max(a.x, b.x) + r, Math.max(a.y, b.y) + r, Math.max(a.z, b.z) + r, out);
+        Math.min(a.z, b.z) - r, Math.max(a.x, b.x) + r, Math.max(a.y, b.y) + r, Math.max(a.z, b.z) + r, out, false);
   }
 
   private final ShapeCast shapeCast = new ShapeCast();
@@ -1952,10 +2033,11 @@ public class PhysicsSystem implements ISystem {
 
   /**
    * The colliders whose grid cells overlap the box (all colliders before the first step or when the scene's colliders
-   * changed since), each once.
+   * changed since), each once; with {@code skipFarLarge}, without the large colliders whose indexed bounds are more
+   * than {@link #LARGE_MOVE_SLACK} from the box.
    */
   private void collect(List<Collider> all, float x0, float y0, float z0, float x1, float y1, float z1,
-      List<Collider> out) {
+      List<Collider> out, boolean skipFarLarge) {
     out.clear();
     if (!gridMatches(all)) {
       out.addAll(all);
@@ -1967,7 +2049,10 @@ public class PhysicsSystem implements ISystem {
     this.collectOut = null;
     final var large = this.grid.large();
     for (int k = 0; k < large.size(); k++) {
-      collectOnce(large.get(k), this.collectStamp, out);
+      final int index = large.get(k);
+      if (!skipFarLarge || !indexedBoundsMissBox(index, x0, y0, z0, x1, y1, z1)) {
+        collectOnce(index, this.collectStamp, out);
+      }
     }
   }
 

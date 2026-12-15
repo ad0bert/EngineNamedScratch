@@ -21,15 +21,20 @@ import engine.spatial.SpatialGrid;
  * answered in its local space. {@link Collider#offset} is ignored, as for a mesh. A heightfield never collides with a
  * mesh or another heightfield.
  *
+ * <p>
+ * A ray that lies in the surface (within about 1e-5 m of it, such as a line of sight along flat ground that is
+ * tilted) may or may not hit, and may hit at a different distance than a mesh collider of the same triangles; a ray
+ * that crosses the surface always hits. Queries keep their working values in the collider (per-instance scratch, as a
+ * {@link MeshCollider} does), so one collider must not be queried from several threads at once.
+ *
+ * <p>
+ * {@code engine.terrain.Heightfield.collider()} makes one from a heightfield, and {@code engine.terrain.Terrain.build}
+ * gives every chunk one. From plain heights:
+ *
  * <pre>{@code
- * var field = Heightfield.generate(129, 129, 1.5f, (x, z) -> 8f * Heightfield.fbm(x, z, 0.02f, 4, 7L));
- * float[] heights = new float[field.columns() * field.rows()];
- * for (int r = 0; r < field.rows(); r++) {
- *   for (int c = 0; c < field.columns(); c++) {
- *     heights[r * field.columns() + c] = field.sample(c, r);
- *   }
- * }
- * ground.add(new HeightfieldCollider(field.columns(), field.rows(), field.spacing(), heights));
+ * float[] heights = new float[129 * 129]; // row by row, the row index along Z
+ * // ... fill in the heights
+ * ground.add(new HeightfieldCollider(129, 129, 1.5f, heights));
  * }</pre>
  */
 public class HeightfieldCollider extends TriangleSurface {
