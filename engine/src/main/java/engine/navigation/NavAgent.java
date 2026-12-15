@@ -1058,19 +1058,53 @@ public class NavAgent extends Component {
   }
 
   /**
-   * True if the feet at (x, z) stay on the walkable cells: on a floor within a step of the feet, or within a step of
-   * the floor of the waypoint it heads for while the feet are within two steps of that floor. A diagonal link of the
-   * grid may pass by a cell up to a step above one of its ends (so up to two steps above the other): an agent pushed
-   * onto that cell, as a character controller walking down stairs is, may still step down from it onto its way
-   * (#67).
+   * True if the feet at (x, z) stay on the walkable cells: on a floor within a step of the feet, or on a stair. A stair
+   * step is a floor of the cell next to the feet's that is within a step of the floor of the waypoint it heads for
+   * (the feet within two steps of that floor) and within a step of the floor of the feet's own cell or of a third
+   * cell, next to both, whose floor is within a step of the feet. A diagonal link of the grid may pass by a cell up to
+   * a step above one of its ends (so up to two steps above the other), and a capsule may hang on the edge of a higher
+   * step: an agent pushed there, as a character controller walking down stairs is, may still step down onto its way
+   * where the grid's links lead down too, at most two steps. A ledge with no step beside it, such as the open side of
+   * a walkway, is never stepped off (#67, QA on PR #81).
    */
   private boolean onFloors(float x, float z) {
     if (this.grid.isWalkable(this.probe.set(x, this.feet.y, z))) {
       return true;
     }
     final float leg = this.legFloor;
-    return !Float.isNaN(leg) && Math.abs(this.feet.y - leg) <= 2f * this.grid.settings().stepHeight
-        && this.grid.isWalkable(this.probe.set(x, leg, z));
+    final float step = this.grid.settings().stepHeight;
+    if (Float.isNaN(leg) || Math.abs(this.feet.y - leg) > 2f * step) {
+      return false;
+    }
+    final float to = this.grid.floorHeight(this.probe.set(x, leg, z));
+    if (Float.isNaN(to)) {
+      return false;
+    }
+    // the cell the feet stand on (its centre) and where (x, z) lies from it, in cells
+    final var centre = this.grid.nearestWalkable(this.probe.set(this.feet), Float.NaN);
+    if (centre == null) {
+      return false;
+    }
+    final float cs = this.grid.settings().cellSize;
+    final int di = (int) Math.floor((x - centre.x) / cs + 0.5f);
+    final int dj = (int) Math.floor((z - centre.z) / cs + 0.5f);
+    if (Math.abs(di) > 1 || Math.abs(dj) > 1 || di == 0 && dj == 0) {
+      return false;
+    }
+    // the floor of the feet's cell (a capsule may hang above it, on the edge of a higher step) or of a cell next to
+    // both, within a step of the feet, that is a step from that floor: the stair the grid's links follow
+    for (int ai = -1; ai <= 1; ai++) {
+      for (int aj = -1; aj <= 1; aj++) {
+        if (ai == di && aj == dj || Math.abs(ai - di) > 1 || Math.abs(aj - dj) > 1) {
+          continue;
+        }
+        final float via = this.grid.floorHeight(this.probe.set(centre.x + ai * cs, this.feet.y, centre.z + aj * cs));
+        if (!Float.isNaN(via) && Math.abs(via - to) <= step) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   /**

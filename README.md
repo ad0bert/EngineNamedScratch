@@ -677,9 +677,11 @@ and movement, lag compensation and security, and `docs/design/networking.md` for
   `radius`es together and, once it stands on a walkable cell, never steps off the walkable cells (every update
   checks where its step ends, also with no neighbour near; a `CharacterController` can still be pushed by physics,
   e.g. by another capsule); neighbours come from buckets, not an all-pairs loop. Its feet are on the floor (for a
-  `CharacterController`, its capsule's lower end less the `skinWidth` it hovers), and a step may also end on a floor
-  within a step height of the waypoint it heads for (if the feet are within two), so a capsule walking down stairs
-  can step off the side of a step onto its path instead of standing on the step.
+  `CharacterController`, its capsule's lower end less the `skinWidth` it hovers). On stairs a step may also go down
+  more than a step height, at most two, onto a floor within a step height of the waypoint it heads for, where a stair
+  step next to both cells bridges the drop (as the grid's links do), so a capsule walking down stairs can step off the
+  side of a step onto its path instead of standing on the step; a ledge with no step beside it, such as the open side
+  of a walkway, is never stepped off.
   Avoidance is per `NavGrid`: agents on different grids ignore each other. Agents sent to the same spot gather
   round it: one that comes within `stopDistance` of an agent that already arrived there has arrived too, instead of
   circling it. An agent stuck among agents that stand still plans a short detour round them on a fine lattice (every
