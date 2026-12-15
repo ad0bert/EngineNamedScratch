@@ -230,4 +230,44 @@ class NavShortWallTest {
     assertTrue(out.isEmpty(), "no turning points: " + out);
     assertTrue(planner.plan(from, new Vector3f(0.02f, 0f, 2f), out), "a way to a point further away");
   }
+
+  @Test
+  void anAgentSqueezedIntoAWallsMarginDoesNotPlanAgainAtEveryCell() {
+    // QA round 1 on PR #83, point 2: an agent pushed into a wall's margin stands on a cell that is not walkable, and no
+    // straight line from there is walkable, so the corner re-plan (#78) planned again at every cell it entered along
+    // the wall (about 3.5 plans a second). Here a walker starts in the margin of a 20 m wall and walks along it, past a
+    // row of 21 standing agents that leaves it a 0.7 m wide corridor next to the wall: it walks the margin, plans at
+    // most once a second and gets through (planning at every cell, it planned 5-6 times, 2 a second, and with the row
+    // at z = -0.15 or -0.1 it got stuck in the corridor)
+    for (final float rowZ : new float[] { -0.15f, -0.1f, -0.05f, 0f, 0.05f }) {
+      final var w = new World(false, 15f).wall(-10f, -1.25f, 10f, -1.25f).bake();
+      for (int i = 0; i <= 20; i++) {
+        w.agent(-6f + 0.6f * i, rowZ);
+      }
+      final var walker = w.agent(-8f, -0.7f);
+      w.scene.flush();
+      w.step();
+      walker.setDestination(new Vector3f(9f, 0f, -0.25f));
+      final List<Integer> plans = new ArrayList<>();
+      final var feet = new Vector3f();
+      int worst = 0;
+      int off = 0;
+      for (int s = 0; s < 15 * 60 && !walker.hasArrived(); s++) {
+        w.step();
+        plans.add(walker.plans);
+        if (s >= 60) {
+          worst = Math.max(worst, walker.plans - plans.get(s - 60));
+        }
+        final var p = walker.entity().transform().position();
+        if (!w.grid.isWalkable(feet.set(p.x, 0f, p.z))) {
+          off++;
+        }
+      }
+      final String name = "row at z " + rowZ;
+      assertTrue(off >= 60, name + ": the walker walks in the wall's margin for a second or more (" + off + " steps)");
+      assertTrue(walker.hasArrived(), name + ": it gets through within 15 s (at " + walker.entity().transform().position()
+          + ", " + walker.plans + " plans)");
+      assertTrue(worst <= 1, name + ": " + worst + " plans within one second (" + walker.plans + " in all)");
+    }
+  }
 }

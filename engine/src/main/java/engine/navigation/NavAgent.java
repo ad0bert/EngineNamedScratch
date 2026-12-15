@@ -16,8 +16,9 @@ import engine.physics.CharacterController;
  * along the path itself, at the floor's height. It turns to face where it goes (about Y) when {@link #turn} is set.
  * It plans again when the destination changes, when it has made no progress for {@link #stuckTime} seconds, and
  * every {@link #repathInterval} seconds if that is above zero (for targets that move). With {@link #avoidOthers} it
- * also plans again when, entering another of the grid's cells, it can no longer walk straight to the waypoint it heads
- * for (the others pushed it round a corner).
+ * also plans again when, entering another walkable cell of the grid, it can no longer walk straight to the waypoint it
+ * heads for (the others pushed it round a corner): at most once per {@link #stuckTime} for the same waypoint, and such a
+ * plan is no progress for the watchdog (walking back along it does not count as getting along its way).
  *
  * <p>
  * With {@link #avoidOthers} (the default) it steps around the other agents of the same grid instead of walking into
@@ -138,6 +139,18 @@ public class NavAgent extends Component {
   private int detoursSincePlan;
   /** The grid-sized cell it stood in at the last update (see {@link #update}), to check its sight of the waypoint. */
   private long lastCell = Long.MIN_VALUE;
+  /**
+   * The pending plan is a corner re-plan (see {@link #update}): it keeps the progress counts, so walking back along the
+   * new path to where it lost sight of the waypoint is no progress and the watchdog still fires (#78, QA round 1).
+   */
+  private boolean cornerPlan;
+  /**
+   * Seconds before it may make another corner re-plan for the waypoint {@link #lostSight} (at most one per
+   * {@link #stuckTime} for the same waypoint).
+   */
+  private float cornerFor;
+  /** The waypoint whose sight the last corner re-plan lost. */
+  private final Vector3f lostSight = new Vector3f(Float.NaN);
   /** {@link #nextToArrived} only counts agents it can walk straight to (set while {@link #joinsGroup} asks). */
   private boolean reachableOnly;
   /** Seconds before it may search the detour's wider windows again, after they found no way round. */
@@ -210,6 +223,8 @@ public class NavAgent extends Component {
     this.destination.set(target);
     this.hasDestination = true;
     this.needsPath = true;
+    this.cornerPlan = false;
+    this.cornerFor = 0f;
     this.arrived = false;
     this.waited = 0f;
     this.stalled = 0f;
@@ -299,6 +314,9 @@ public class NavAgent extends Component {
     if (this.noWideFor > 0f) {
       this.noWideFor -= dt;
     }
+    if (this.cornerFor > 0f) {
+      this.cornerFor -= dt;
+    }
     if (this.needsPath || this.repathInterval > 0f && this.sinceRepath >= this.repathInterval) {
       plan();
     }
@@ -318,14 +336,23 @@ public class NavAgent extends Component {
     final var target = this.path.get(this.next);
     final float distance = flat(target);
     // pushed round a corner by the others (avoidance, or a capsule sliding along a wall): once the waypoint it heads
-    // for is out of walkable straight sight, plan from here (checked when it enters another cell; #78)
+    // for is out of walkable straight sight, plan from here (checked when it enters another cell; #78). Not from a
+    // cell off the walkable ones (a capsule pushed into a wall's margin), where no straight line is walkable: else it
+    // planned at every cell along a wall. At most once per stuckTime for the same lost waypoint, and keeping the
+    // progress counts: a leaver pushed beside a wall end by its group planned again and again, each new path led back
+    // through the same waypoint, and walking it counted as progress, so the watchdog never asked the group for room
+    // (QA round 1 on PR #83)
     if (this.avoidOthers && this.detour.isEmpty()) {
       final float cs = this.grid.settings().cellSize;
       final long cell = (long) Math.floor(this.feet.x / cs) << 32 | (long) Math.floor(this.feet.z / cs) & 0xffffffffL;
       if (cell != this.lastCell) {
         this.lastCell = cell;
-        if (!this.grid.walkableLine(this.feet, target)) {
+        if ((this.cornerFor <= 0f || !this.lostSight.equals(target.x, target.y, target.z))
+            && this.grid.isWalkable(this.feet) && !this.grid.walkableLine(this.feet, target)) {
           this.needsPath = true;
+          this.cornerPlan = true;
+          this.cornerFor = this.stuckTime;
+          this.lostSight.set(target);
         }
       }
     }
@@ -377,6 +404,7 @@ public class NavAgent extends Component {
       this.watchdog += this.stuckTime * 0.5f;
       this.watchdogs++;
       this.needsPath = true;
+      this.cornerPlan = false;
       this.needsDetour = true;
       this.strict = true;
     }
@@ -393,6 +421,7 @@ public class NavAgent extends Component {
       final float before = this.sinceProgress;
       if ((this.sinceProgress += dt) > this.stuckTime) {
         this.needsPath = true; // pushed off the path or blocked: plan from here
+        this.cornerPlan = false;
         this.needsDetour = this.avoidOthers; // and round the agents standing in the way, if any
         this.sinceProgress = 0f;
       } else if (this.avoidOthers && before <= this.stuckTime * 0.5f && this.sinceProgress > this.stuckTime * 0.5f) {
@@ -443,8 +472,11 @@ public class NavAgent extends Component {
     this.next = this.path.size() > 1 ? 1 : 0;
     this.bestDistance = Float.MAX_VALUE;
     this.sinceProgress = 0f;
-    this.replanned = true;
-    this.detoursSincePlan = 0;
+    if (!this.cornerPlan) {
+      this.replanned = true;
+      this.detoursSincePlan = 0;
+    }
+    this.cornerPlan = false;
     this.detourJoins = -1;
   }
 

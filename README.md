@@ -682,7 +682,8 @@ and movement, lag compensation and security, and `docs/design/networking.md` for
   circling it; one stuck next to the group for `stuckTime` joins it too when the group stands on the waypoint it heads
   for (or round it on its last leg), so a group arriving in single file round a wall end gathers round the spot
   instead of stopping as a queue. An agent pushed round a corner by the others plans again once it cannot walk
-  straight to its next waypoint. An agent stuck among agents that stand still plans a short detour round them on a
+  straight to its next waypoint from a walkable cell (at most once per `stuckTime` for the same waypoint; walking
+  back along that plan is no progress, so the watchdog still asks a group for room). An agent stuck among agents that stand still plans a short detour round them on a
   fine lattice (every straight leg is checked against each cell it crosses, so it does not cut the corner of a
   wall's margin, and it never ends behind a wall it cannot see its path through), and one leaving a group it
   gathered with that is shut in asks the agents of that group in its way to step aside (a little, staying arrived);
