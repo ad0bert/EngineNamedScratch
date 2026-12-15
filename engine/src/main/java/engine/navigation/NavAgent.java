@@ -65,7 +65,8 @@ import engine.physics.CharacterController;
  *
  * <p>
  * Positions are those of the entity's origin; {@link #footOffset} is how far its feet are below it (for a character
- * controller's capsule, its half height plus radius: set automatically on the first update).
+ * controller's capsule, its half height plus radius: set automatically on the first update). With a character
+ * controller the feet are a further {@link CharacterController#skinWidth} lower, on the floor its capsule hovers over.
  */
 public class NavAgent extends Component {
   private final NavGrid grid;
@@ -135,6 +136,8 @@ public class NavAgent extends Component {
   private float[] nearX = new float[8];
   private float[] nearZ = new float[8];
   private final Vector3f probe = new Vector3f();
+  /** Floor height of the waypoint it heads for this update (see {@link #onFloors}); NaN when not following a path. */
+  private float legFloor = Float.NaN;
   /** Way round standing agents, planned when stuck among them; empty when not detouring. */
   private final List<Vector3f> detour = new ArrayList<>();
   private int detourNext;
@@ -261,7 +264,10 @@ public class NavAgent extends Component {
       this.radius = capsule != null ? capsule.radius : this.grid.settings().agentRadius;
     }
     final var t = entity().transform();
-    t.worldPosition(this.feet).sub(0f, this.footOffset, 0f);
+    // a character controller keeps its capsule a skin above the floor it stands on: the feet are on the floor, so the
+    // walkable checks below see a step down of up to the grid's step height as one (#67)
+    final float hover = body != null && body.isEnabled() ? Math.max(body.skinWidth, 0f) : 0f;
+    t.worldPosition(this.feet).sub(0f, this.footOffset + hover, 0f);
     this.grid.agents.track(this, this.feet.x, this.feet.z);
     if (!this.hasDestination) {
       if (this.yielding) {
@@ -373,7 +379,9 @@ public class NavAgent extends Component {
     // how long the chosen velocity is applied: a step, or less to stop on the target
     final float stepLen = Math.min(len, this.speed * dt) / this.speed;
     if (this.avoidOthers && this.speed > 0f) {
+      this.legFloor = target.y;
       avoid(walking ? dt : stepLen);
+      this.legFloor = Float.NaN;
     }
     this.velocity.set(this.move);
     if (this.move.x == 0f && this.move.z == 0f) {
@@ -926,8 +934,7 @@ public class NavAgent extends Component {
       }
     }
     final boolean onGrid = this.grid.isWalkable(this.feet);
-    if (n == 0 && (!onGrid || this.grid.isWalkable(this.probe.set(this.feet.x + this.move.x * time, this.feet.y,
-        this.feet.z + this.move.z * time)))) {
+    if (n == 0 && (!onGrid || onFloors(this.feet.x + this.move.x * time, this.feet.z + this.move.z * time))) {
       return; // nobody near and the step stays on the walkable cells
     }
     if (n > MAX_NEIGHBOURS) { // the nearest ones: move them to the front
@@ -1047,7 +1054,23 @@ public class NavAgent extends Component {
         }
       }
     }
-    return !onGrid || this.grid.isWalkable(this.probe.set(nx, this.feet.y, nz));
+    return !onGrid || onFloors(nx, nz);
+  }
+
+  /**
+   * True if the feet at (x, z) stay on the walkable cells: on a floor within a step of the feet, or within a step of
+   * the floor of the waypoint it heads for while the feet are within two steps of that floor. A diagonal link of the
+   * grid may pass by a cell up to a step above one of its ends (so up to two steps above the other): an agent pushed
+   * onto that cell, as a character controller walking down stairs is, may still step down from it onto its way
+   * (#67).
+   */
+  private boolean onFloors(float x, float z) {
+    if (this.grid.isWalkable(this.probe.set(x, this.feet.y, z))) {
+      return true;
+    }
+    final float leg = this.legFloor;
+    return !Float.isNaN(leg) && Math.abs(this.feet.y - leg) <= 2f * this.grid.settings().stepHeight
+        && this.grid.isWalkable(this.probe.set(x, leg, z));
   }
 
   /**
