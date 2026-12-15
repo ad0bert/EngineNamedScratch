@@ -870,8 +870,8 @@ or `engine.audio().play(clip, position)` for one-shots. Animation: `entity.add(n
   when loading.
 - Navigation grids are 2.5D: walkable heights are sampled at cell centres (a cell is walkable if its centre is and
   the agent fits there), so narrow gaps smaller than a cell may close, and jumps or drops are not links in the graph.
-  Baking is synchronous and costs about a millisecond per 10 cells (1.6 s for the demo's 120 x 120 cells in the CI
-  container). Agent avoidance is local steering among agents only (not dynamic bodies or the player): agents can
+  Baking is synchronous and costs about a millisecond per 40 cells (about 1.5 s for the demo's 240 x 260 cells over
+  the field and the hills, the first bake of the run in the cloud container). Agent avoidance is local steering among agents only (not dynamic bodies or the player): agents can
   still block narrow passages, a spot taken by an agent that is not gathered there (one sent elsewhere, or with no
   destination) is still out of reach, agents meeting at a point gather in arrival order rather than in a formation,
   and a dense crowd may wait or re-plan rather than flow. A gathered group keeps counting as gathered when the agent
