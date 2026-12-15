@@ -11,6 +11,7 @@ import java.util.Map;
 import java.util.Random;
 
 import org.joml.Vector3f;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 import engine.ecs.ComponentUpdateSystem;
@@ -218,6 +219,32 @@ class NavWallEndTest {
   }
 
   @Test
+  void theLeavingSeedsQAFoundOnPr77ArriveInTime() {
+    // QA on PR #77, finding 2: seed 89 with a controller, all together (a leaver pushed round the wall end slid down
+    // the far side of the wall towards its destination and stayed there, 2 leavers out after 150 s), and seeds 232
+    // and 397 without one (23-25 s instead of 9 s). leave() allows 15 s per agent one at a time, 30 s all together
+    for (final boolean together : new boolean[] { false, true }) {
+      leave(true, together, 89);
+      leave(false, together, 232);
+      leave(false, together, 397);
+    }
+  }
+
+  @Test
+  @Disabled("about 40 s; run by hand: -Djunit.jupiter.conditions.deactivate=org.junit.*DisabledCondition")
+  void agentsLeavingAGroupArriveOverAllSeeds() {
+    // #78 criterion 6: seeds 1-400 without a controller and 1-100 with one, one at a time and all together
+    for (final boolean together : new boolean[] { false, true }) {
+      for (long seed = 1; seed <= 400; seed++) {
+        leave(false, together, seed);
+      }
+      for (long seed = 1; seed <= 100; seed++) {
+        leave(true, together, seed);
+      }
+    }
+  }
+
+  @Test
   void anAgentStopsAtItsDestinationWhenAnotherStandsByTheCentreOfItsCell() {
     // the path ends on the centre of the destination's cell (2.25, 2.25), 0.28 m from the destination (2.05, 2.05);
     // an agent standing at (2.5, 2.5) is 0.35 m from that centre, so the walker cannot get within stopDistance of the
@@ -293,6 +320,35 @@ class NavWallEndTest {
     }
     assertTrue(stuck.watchdogs > 0, "the watchdog planned again within 10 s (" + stuck.detours + " detours, at "
         + stuck.entity().transform().position() + ")");
+  }
+
+  @Test
+  void agentsArrivingInSingleFileRoundTheWallEndGatherRoundTheGoal() {
+    // QA on PR #77, finding 3: an agent that touched an arrived one before its last leg stopped there, so a group
+    // coming round a wall end in single file stopped as a queue back along the path (here up to 6.3 m from the goal,
+    // and some never arrived). 12 agents in a column along the west side of the wall, the goal just round its end
+    // with free floor all round: every agent stands within 3 m of it
+    final var goal = new Vector3f(0.75f, 0f, 0.75f);
+    for (final boolean controllers : new boolean[] { false, true }) {
+      final var w = new World(controllers);
+      final List<NavAgent> group = new ArrayList<>();
+      for (int i = 0; i < 12; i++) {
+        group.add(w.agent(-0.9f, -1f - 0.7f * i));
+      }
+      w.scene.flush();
+      group.forEach(a -> a.setDestination(goal));
+      for (int s = 0; s < 1800 && !group.stream().allMatch(NavAgent::hasArrived); s++) {
+        w.step(List.of());
+      }
+      for (int i = 0; i < group.size(); i++) {
+        final var a = group.get(i);
+        final var p = a.entity().transform().position();
+        final double d = Math.hypot(p.x - goal.x, p.z - goal.z);
+        final String name = "controller " + controllers + ", agent " + i + " at " + p;
+        assertTrue(a.hasArrived(), name + ": has arrived within 30 s");
+        assertTrue(d <= 3.0, name + ": stands " + d + " m from the goal");
+      }
+    }
   }
 
   // ---- criterion 2: detours next to a wall ------------------------------------------------------------------------

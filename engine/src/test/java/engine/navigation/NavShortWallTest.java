@@ -121,6 +121,33 @@ class NavShortWallTest {
     }
   }
 
+  @Test
+  void aRowNextToAShortWallIsPassedAsFastAsOnV0140() {
+    // QA on PR #77, finding 1: once a newly planned detour stopped counting as progress, the watchdog sent the walker
+    // back into the row once, about 1.5 s into its long detour round the wall (10.4 s, 2 watchdog re-plans, against
+    // 7.2 s and none on v0.14.0). The first detour since the path was planned counts as progress again (#78)
+    for (final boolean controllers : new boolean[] { false, true }) {
+      // v0.14.0 took 7.18 s without a controller and 7.27 s with one, for every row length here
+      final float most = 1.15f * (controllers ? 7.27f : 7.18f);
+      for (final int count : new int[] { 16, 18, 22, 26, 34 }) {
+        final var w = new World(controllers, 40f).wall(0f, -10f, 0f, 0f).bake();
+        final var walker = w.agent(0.75f, -0.25f);
+        row(w, count, -1.25f);
+        w.scene.flush();
+        w.step();
+        walker.setDestination(new Vector3f(0.75f, 0f, -6.25f));
+        int s = 0;
+        for (; s < 30 * 60 && !walker.hasArrived(); s++) {
+          w.step();
+        }
+        final String name = "controller " + controllers + ", row of " + count;
+        assertTrue(walker.hasArrived() && s * DT <= most, name + ": arrives within " + most + " s (" + s * DT + " s, "
+            + walker.detours + " detours, " + walker.watchdogs + " watchdog re-plans)");
+        assertTrue(walker.watchdogs <= 1, name + ": the watchdog planned again " + walker.watchdogs + " times");
+      }
+    }
+  }
+
   // ---- criterion 2: a path that first leads away from the destination ------------------------------------------
 
   @Test
