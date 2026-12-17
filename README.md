@@ -689,9 +689,9 @@ and movement, lag compensation and security, and `docs/design/networking.md` for
   otherwise.
 - **Terrain:** a `Heightfield` (from a function, an image or the built-in fractal noise `Heightfield.fbm`) becomes
   chunked `Terrain` entities: smooth-normal meshes in metres-based uvs for tiling textures, coarser levels of detail
-  every second and fourth sample with skirts against cracks, and full-detail `HeightfieldCollider`s, so physics, character
-  controllers and navigation walk on it. `SplatMap` turns height and slope rules (`SplatRule`) into an RGBA weight map
-  for up to four texture layers, which `Terrain.Settings.splat` blends with a built-in splat shader.
+  every second and fourth sample with skirts against cracks, and full-detail `HeightfieldCollider`s, so physics,
+  character controllers and navigation walk on it. `SplatMap` turns height and slope rules (`SplatRule`) into an RGBA
+  weight map for up to four texture layers, which `Terrain.Settings.splat` blends with a built-in splat shader.
 - **Navigation:** `NavGrid` bakes where an agent of a given radius, height, step and slope can walk from the static
   colliders (up to four floors per cell, so bridges and storeys work), finds paths with A* (no corner cutting) and
   straightens them; regions can be baked again and cells blocked at run time. Walkable floors are labelled into
@@ -871,8 +871,9 @@ or `engine.audio().play(clip, position)` for one-shots. Animation: `entity.add(n
 - Navigation grids are 2.5D: walkable heights are sampled at cell centres (a cell is walkable if its centre is and
   the agent fits there), so narrow gaps smaller than a cell may close, and jumps or drops are not links in the graph.
   Baking is synchronous and costs about a millisecond per 40 cells (about 1.5 s for the demo's 240 x 260 cells over
-  the field and the hills, the first bake of the run in the cloud container). Agent avoidance is local steering among agents only (not dynamic bodies or the player): agents can
-  still block narrow passages, a spot taken by an agent that is not gathered there (one sent elsewhere, or with no
+  the field and the hills, the first bake of the run in the cloud container). Agent avoidance is local steering among
+  agents only (not dynamic bodies or the player): agents can still block narrow passages,
+  a spot taken by an agent that is not gathered there (one sent elsewhere, or with no
   destination) is still out of reach, agents meeting at a point gather in arrival order rather than in a formation,
   and a dense crowd may wait or re-plan rather than flow. A gathered group keeps counting as gathered when the agent
   on the goal leaves (a newcomer stops next to the group, not on the free goal). Agents only make room for one of
