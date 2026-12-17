@@ -217,6 +217,12 @@ final class ConvexTests {
     final Vector3f[] pb = vectors(4);
     final float[] lambda = new float[4];
     int n;
+    // the simplex before the last reduction, put back when the reduction made no progress (#69)
+    final Vector3f[] savedW = vectors(4);
+    final Vector3f[] savedPa = vectors(4);
+    final Vector3f[] savedPb = vectors(4);
+    final float[] savedLambda = new float[4];
+    int savedN;
     final Vector3f v = new Vector3f();
     final Vector3f dir = new Vector3f();
     final Vector3f ca = new Vector3f();
@@ -451,6 +457,7 @@ final class ConvexTests {
       if (duplicate) {
         break;
       }
+      saveSimplex(sc);
       sc.n++;
       if (!closest(sc)) {
         return 0f; // the origin is inside the tetrahedron
@@ -461,8 +468,14 @@ final class ConvexTests {
       }
       final float next = sc.v.lengthSquared();
       if (next >= vv * (1f - 1e-7f)) {
-        vv = next;
-        break; // no progress any more
+        // no progress any more: rounding let a point of the face v already lies on look closer, and the reduced
+        // simplex is no nearer (often farther: a corner far off the face). Keep the simplex that was best (#69).
+        if (next > vv) {
+          restoreSimplex(sc);
+        } else {
+          vv = next;
+        }
+        break;
       }
       vv = next;
     }
@@ -473,6 +486,26 @@ final class ConvexTests {
       sc.cb.fma(sc.lambda[i], sc.pb[i]);
     }
     return (float) Math.sqrt(vv);
+  }
+
+  private static void saveSimplex(Scratch sc) {
+    for (int i = 0; i < sc.n; i++) {
+      sc.savedW[i].set(sc.w[i]);
+      sc.savedPa[i].set(sc.pa[i]);
+      sc.savedPb[i].set(sc.pb[i]);
+      sc.savedLambda[i] = sc.lambda[i];
+    }
+    sc.savedN = sc.n;
+  }
+
+  private static void restoreSimplex(Scratch sc) {
+    for (int i = 0; i < sc.savedN; i++) {
+      sc.w[i].set(sc.savedW[i]);
+      sc.pa[i].set(sc.savedPa[i]);
+      sc.pb[i].set(sc.savedPb[i]);
+      sc.lambda[i] = sc.savedLambda[i];
+    }
+    sc.n = sc.savedN;
   }
 
   /**
