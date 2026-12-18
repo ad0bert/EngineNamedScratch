@@ -15,6 +15,7 @@ import com.jogamp.opengl.GL3;
 
 import engine.ecs.Scene;
 import engine.render.Material;
+import engine.render.MeshRenderer;
 import engine.render.NullRenderBackend;
 import engine.render.TextureOptions;
 import engine.resources.ResourceManager;
@@ -55,11 +56,13 @@ class SplatShaderTest {
     final var declared = uniforms(e.text());
 
     // what Terrain puts in the material's params
-    final var material = new Material();
     final var settings = new Terrain.Settings();
     final var res = new ResourceManager(new NullRenderBackend());
     settings.splat = new Terrain.Splat().layer(res.white(), SplatRule.everywhere());
-    Terrain.build(new Scene(), res, Heightfield.generate(9, 9, 1f, (x, z) -> 0f), material, settings, "t");
+    final var scene = new Scene();
+    Terrain.build(scene, res, Heightfield.generate(9, 9, 1f, (x, z) -> 0f), new Material(), settings, "t");
+    scene.flush();
+    final var material = scene.components(MeshRenderer.class).get(0).material; // the terrain's copy
     assertEquals(9, material.params.size());
     for (final String name : material.params.values().keySet()) {
       assertTrue(declared.containsKey(name), "declares " + name);

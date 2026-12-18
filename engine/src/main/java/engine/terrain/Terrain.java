@@ -6,7 +6,11 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.joml.Matrix4fc;
+import org.joml.Vector2fc;
 import org.joml.Vector3f;
+import org.joml.Vector3fc;
+import org.joml.Vector4fc;
 
 import engine.ecs.Entity;
 import engine.ecs.Scene;
@@ -117,16 +121,25 @@ public final class Terrain {
    * chunk. The meshes are uploaded through {@code resources}, which owns (and disposes) them.
    *
    * <p>
-   * With {@link Settings#splat} set, {@code material} is set up for splatting before it is used: its
-   * {@link Material#fragmentShader} becomes {@link #SPLAT_SHADER}, and its {@link Material#params} get the splat map
-   * ({@link #SPLAT_MAP_PARAM}, computed by {@link SplatMap#build(Heightfield, List)} from the layers' rules and
-   * uploaded through {@code resources} as {@link TextureOptions#DATA_CLAMPED}), the layer textures
-   * ({@link #SPLAT_LAYER_PARAMS}; the white texture for unused ones) and {@code uTextureSize}, {@code uSpacing},
-   * {@code uColumns}, {@code uRows}. The material's colour tints the layers and its lighting model and parameters
-   * (specular, shininess, pbr, metallic, roughness, reflectance, ambient, emissive) apply; its texture and maps are not
-   * used. Every chunk shares the material.
+   * With {@link Settings#splat} set, the terrain draws with its own copy of {@code material}, set up for splatting;
+   * {@code material} itself is not changed, so one material can be passed to several splat terrains and each keeps its
+   * own splat map. The copy is a plain {@link Material} (also when {@code material} is a subclass) with every setting of it; its
+   * {@link Material#fragmentShader} is {@link #SPLAT_SHADER}, and its {@link Material#params} are those of
+   * {@code material} plus the splat map ({@link #SPLAT_MAP_PARAM}, computed by {@link SplatMap#build(Heightfield, List)}
+   * from the layers' rules and uploaded through {@code resources} as {@link TextureOptions#DATA_CLAMPED}), the layer
+   * textures ({@link #SPLAT_LAYER_PARAMS}; the white texture for unused ones) and {@code uTextureSize},
+   * {@code uSpacing}, {@code uColumns}, {@code uRows}. The material's colour tints the layers and its lighting model
+   * and parameters (specular, shininess, pbr, metallic, roughness, reflectance, ambient, emissive) apply; its texture
+   * and maps are not used. Every chunk of the terrain shares the copy: to change it after the build, change the
+   * {@link MeshRenderer#material} of any chunk (a child of the returned root); changes to {@code material} no longer
+   * reach the terrain. Without a splat every chunk uses {@code material} itself.
+   *
+   * <p>
+   * Each build uploads new chunk meshes and, with a splat, a new splat map; they stay in GPU memory until
+   * {@link ResourceManager#dispose()} or until the {@link ResourceManager#openScope() scope} they were made in closes.
    *
    * @throws IllegalArgumentException if {@code chunkCells} does not fit {@code levels}, or {@code splat} has no layers
+   * @throws NullPointerException     if {@code splat} is set and {@code material} is null
    */
   public static Entity build(Scene scene, ResourceManager resources, Heightfield field, Material material,
       Settings settings, String name) {
@@ -134,9 +147,8 @@ public final class Terrain {
     if (settings.chunkCells <= 0 || settings.chunkCells % step != 0) {
       throw new IllegalArgumentException("chunkCells must be a positive multiple of " + step);
     }
-    if (settings.splat != null) {
-      applySplat(resources, field, material, settings, name);
-    }
+    final Material drawn = settings.splat != null ? splatMaterial(resources, field, material, settings, name)
+        : material;
     final var root = new Entity(name);
     scene.add(root);
     final int cellsX = field.columns() - 1;
@@ -149,7 +161,7 @@ public final class Terrain {
         chunk.transform().setParent(root.transform());
         chunk.transform().position().set(c0 * field.spacing(), 0f, r0 * field.spacing());
         final var full = chunkMesh(field, c0, r0, w, d, 1, settings.textureSize, settings.skirtDepth);
-        final var renderer = chunk.add(new MeshRenderer(resources.mesh(full), material));
+        final var renderer = chunk.add(new MeshRenderer(resources.mesh(full), drawn));
         for (int level = 1; level < settings.levels; level++) {
           final int s = 1 << level;
           if (w % s != 0 || d % s != 0) {
@@ -169,12 +181,15 @@ public final class Terrain {
     return root;
   }
 
-  private static void applySplat(ResourceManager resources, Heightfield field, Material material, Settings settings,
-      String name) {
+  /** A copy of {@code source} set up for the splat shader with this terrain's splat map; {@code source} is unchanged. */
+  private static Material splatMaterial(ResourceManager resources, Heightfield field, Material source,
+      Settings settings, String name) {
+    Objects.requireNonNull(source, "material");
     final var splat = settings.splat;
     if (splat.textures.isEmpty()) {
       throw new IllegalArgumentException("Terrain.Settings.splat has no layers");
     }
+    final var material = copy(source);
     final var map = SplatMap.build(field, splat.rules);
     final var key = "gen:terrain-splat-" + SPLAT_MAPS.incrementAndGet() + "-" + name;
     material.fragmentShader = SPLAT_SHADER;
@@ -185,6 +200,53 @@ public final class Terrain {
     }
     material.params.set("uTextureSize", settings.textureSize).set("uSpacing", field.spacing())
         .set("uColumns", field.columns()).set("uRows", field.rows());
+    return material;
+  }
+
+  /** Every setting of {@code m} in a new {@link Material} (with its own {@link Material#sortKey}). */
+  static Material copy(Material m) {
+    final var c = new Material();
+    c.texture = m.texture;
+    c.normalMap = m.normalMap;
+    c.normalScale = m.normalScale;
+    c.normalMapFlipY = m.normalMapFlipY;
+    c.specularMap = m.specularMap;
+    c.heightMap = m.heightMap;
+    c.heightScale = m.heightScale;
+    c.color.set(m.color);
+    c.specular = m.specular;
+    c.shininess = m.shininess;
+    c.pbr = m.pbr;
+    c.metallic = m.metallic;
+    c.roughness = m.roughness;
+    c.metalRoughMap = m.metalRoughMap;
+    c.reflectance = m.reflectance;
+    c.ambient.set(m.ambient);
+    c.uvScale.set(m.uvScale);
+    c.uvOffset.set(m.uvOffset);
+    c.clampUv = m.clampUv;
+    c.emissive.set(m.emissive);
+    c.emissiveMap = m.emissiveMap;
+    c.alphaCutoff = m.alphaCutoff;
+    c.unlit = m.unlit;
+    c.transparent = m.transparent;
+    c.glass = m.glass;
+    c.pointSize = m.pointSize;
+    c.fragmentShader = m.fragmentShader;
+    c.vertexShader = m.vertexShader;
+    m.params.forEach((key, value) -> { // vectors and matrices copied, so the two never share one
+      switch (value) {
+      case Float f -> c.params.set(key, f);
+      case Integer i -> c.params.set(key, i);
+      case Vector2fc v -> c.params.set(key, v);
+      case Vector3fc v -> c.params.set(key, v);
+      case Vector4fc v -> c.params.set(key, v);
+      case Matrix4fc v -> c.params.set(key, v);
+      case GpuTexture t -> c.params.set(key, t);
+      default -> throw new IllegalStateException("unexpected shader param " + key + ": " + value);
+      }
+    });
+    return c;
   }
 
   /**

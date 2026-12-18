@@ -1,6 +1,7 @@
 package engine.render.gl;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -59,6 +60,7 @@ public final class GlBackend implements RenderBackend {
 
   @Override
   public GpuTexture createTexture(ImageData image, TextureOptions options) {
+    Objects.requireNonNull(options, "options");
     return new GlTexture(this.glSupplier, image, options);
   }
 

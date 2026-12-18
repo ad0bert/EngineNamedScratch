@@ -223,7 +223,10 @@ The simple way: give `Terrain.Settings.splat` the layers' textures and rules, an
 with the built-in splat shader (`Terrain.SPLAT_SHADER`). Each layer repeats every `Settings.textureSize` metres; the
 splat map is uploaded clamped to the edge and without mipmaps (`TextureOptions.DATA_CLAMPED`), so it neither bleeds
 over the terrain's edges nor blurs in the distance. The material's colour tints the layers and its lighting model
-applies (pbr, roughness, specular...); its texture and maps are not used.
+applies (pbr, roughness, specular...); its texture and maps are not used. A splat terrain draws with its own copy of
+the material (with the splat shader, its splat map and its size in `params`); the material you pass is not changed,
+so one material can serve several terrains, each with its own splat map. To change the terrain's material after the
+build, change `MeshRenderer.material` of one of its chunks (the children of the returned root; they share the copy).
 
 ```java
 var settings = new Terrain.Settings();
@@ -258,8 +261,11 @@ uniform int uRows;
 uniform float uSpacing;
 uniform float uTextureSize;
 
-vec2 splatUv = (vUv * uTextureSize / uSpacing + 0.5) / vec2(uColumns, uRows);  // chunk uv -> texel centre
-vec4 w = texture(uSplat, splatUv);                                            // layer weights, sum 1
+void main() {
+  vec2 splatUv = (vUv * uTextureSize / uSpacing + 0.5) / vec2(uColumns, uRows);  // chunk uv -> texel centre
+  vec4 w = texture(uSplat, splatUv);                                            // layer weights, sum 1
+  // ... blend your layers by w, light and write the colour
+}
 ```
 
 `shaders/terrain_splat.frag` in the engine jar is a complete example. A main-pass shader that includes only
@@ -831,9 +837,13 @@ or `engine.audio().play(clip, position)` for one-shots. Animation: `entity.add(n
   through `mass`, while bodies that run into it meet an immovable wall.
 - Terrain splatting blends at most four layers with one colour texture each: no normal or roughness maps per layer,
   no triplanar mapping (steep slopes stretch the layers), and every chunk of a terrain shares one material. More
-  needs a shader of your own (see Terrain splatting). Terrain chunks are generated meshes without resource keys, so scene files leave them out: build the terrain again
-  when loading. Its colliders are triangle meshes (no dedicated heightfield shape), which costs more memory than the
-  heights themselves.
+  needs a shader of your own (see Terrain splatting). Terrain chunks are generated meshes without resource keys, so
+  scene files leave them out: build the terrain again when loading. Its colliders are triangle meshes (no dedicated
+  heightfield shape), which costs more memory than the heights themselves. Each `Terrain.build` uploads new chunk
+  meshes and, with a splat, a new splat map (columns x rows x 4 bytes, 1 MB for 512 x 512 samples); rebuilding a
+  terrain does not free the old ones, they stay in GPU memory until `ResourceManager.dispose()`. Build a terrain once,
+  or build it inside a `ResourceManager.openScope()` and close that scope (after removing the terrain's entities)
+  before building it again; there is no release of a single mesh or texture.
 - Navigation grids are 2.5D: walkable heights are sampled at cell centres (a cell is walkable if its centre is and
   the agent fits there), so narrow gaps smaller than a cell may close, and jumps or drops are not links in the graph.
   Baking is synchronous and costs about a millisecond per 10 cells (1.6 s for the demo's 120 x 120 cells in the CI
