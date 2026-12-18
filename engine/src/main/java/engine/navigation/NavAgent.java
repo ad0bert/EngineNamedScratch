@@ -15,7 +15,10 @@ import engine.physics.CharacterController;
  * steers that (so it collides, climbs steps and falls like a player); without one it moves the entity's position
  * along the path itself, at the floor's height. It turns to face where it goes (about Y) when {@link #turn} is set.
  * It plans again when the destination changes, when it has made no progress for {@link #stuckTime} seconds, and
- * every {@link #repathInterval} seconds if that is above zero (for targets that move).
+ * every {@link #repathInterval} seconds if that is above zero (for targets that move). With {@link #avoidOthers} it
+ * also plans again when, entering another walkable cell of the grid, it can no longer walk straight to the waypoint it
+ * heads for (the others pushed it round a corner): at most once per {@link #stuckTime} for the same waypoint, and such a
+ * plan is no progress for the watchdog (walking back along it does not count as getting along its way).
  *
  * <p>
  * With {@link #avoidOthers} (the default) it steps around the other agents of the same grid instead of walking into
@@ -47,25 +50,32 @@ import engine.physics.CharacterController;
  * <p>
  * Agents sent to the same spot gather round it: one that comes within {@link #stopDistance} of the edge of an agent
  * that has already arrived there (and stands nearer the spot) has arrived too, so a group meeting at a point stops
- * instead of circling the first one forever. Without {@link #avoidOthers} it only arrives at the spot itself. The
- * group keeps counting as gathered when the agent on the spot leaves: a newcomer then stops next to the group, not on
- * the free spot.
+ * instead of circling the first one forever. One that is stuck next to the group (it has got neither closer to the spot
+ * nor along its way for {@link #stuckTime}) joins it too: on its last leg next to any agent that arrived there if it
+ * can walk straight to the path's end, and before that if the group stands on the waypoint it heads for (an agent that
+ * arrived there within the two radii and {@link #waypointRadius} of it), it can walk straight to that waypoint and to
+ * an agent that arrived there next to it. One that walks on, or whose waypoint is free, keeps going, so a group
+ * arriving in single file round a wall end gathers round the spot instead of stopping as a queue down the path. Without
+ * {@link #avoidOthers} it only arrives at the spot itself. The group keeps counting as gathered when the agent on the
+ * spot leaves: a newcomer then stops next to the group, not on the free spot.
  *
  * <p>
  * An agent leaving such a group (it arrived there and was given a new destination) can be shut in by the others. Once
- * it has got neither closer to its destination nor along its way (by a quarter of what it walks in {@link #stuckTime})
- * for {@link #stuckTime} seconds (and every half of that while this lasts) it plans again, with a detour that does
- * not squeeze, and asks the agents of that group that it touches (or is within 0.15 m of) on its way out to make room.
- * One that has arrived there, has no destination and avoids others steps aside: as little as clears the leaver's way
- * (at most the leaver's diameter + 0.1 m), at most at its {@link #speed}, never closer to another agent than the two
- * radii nor off the walkable cells. If it has no room it can ask the agents of the group behind it in turn (one more
- * level). It stays arrived ({@link #hasArrived()} stays true, {@link #hasDestination()} false), plans no path and stays
- * where it stepped to. A group never moves for newcomers or agents passing by, and an agent without
- * {@link #avoidOthers} never makes room.
+ * it has got neither closer to its destination nor along its way (by a quarter of what it walks in {@link #stuckTime},
+ * counted from the shortest way since its path was planned or since the first detour after that: a later detour that
+ * makes the way longer starts nothing again) for {@link #stuckTime} seconds (and every half of that while this lasts)
+ * it plans again, with a detour that does not squeeze, and asks the agents of that group that it touches (or is within
+ * 0.15 m of) on its way out to make room. One that has arrived there, has no destination and avoids others steps aside:
+ * as little as clears the leaver's way (at most the leaver's diameter + 0.1 m), at most at its {@link #speed}, never
+ * closer to another agent than the two radii nor off the walkable cells. If it has no room it can ask the agents of the
+ * group behind it in turn (one more level). It stays arrived ({@link #hasArrived()} stays true,
+ * {@link #hasDestination()} false), plans no path and stays where it stepped to. A group never moves for newcomers or
+ * agents passing by, and an agent without {@link #avoidOthers} never makes room.
  *
  * <p>
  * Positions are those of the entity's origin; {@link #footOffset} is how far its feet are below it (for a character
- * controller's capsule, its half height plus radius: set automatically on the first update).
+ * controller's capsule, its half height plus radius: set automatically on the first update). With a character
+ * controller the feet are a further {@link CharacterController#skinWidth} lower, on the floor its capsule hovers over.
  */
 public class NavAgent extends Component {
   private final NavGrid grid;
@@ -115,10 +125,35 @@ public class NavAgent extends Component {
   /** The next detour must fit without {@link #SQUEEZE} and may ask for room whatever it finds (set by the watchdog). */
   private boolean strict;
   private float closest = Float.MAX_VALUE;
-  /** The shortest way left (see {@link #wayLeft}) since the way was planned. */
+  /**
+   * The shortest way left (see {@link #wayLeft}) since the path was last planned, or since the first detour after
+   * that (#78). A later detour does not start it again: walking part of a new detour that only makes the way longer is
+   * no progress (#72).
+   */
   private float wayClosest = Float.MAX_VALUE;
-  /** A path or detour was planned: {@link #wayClosest} starts again from the new way's length. */
+  /**
+   * The path was planned, or the first detour since: {@link #wayClosest} starts again from the new way's length (with
+   * its detour, if any).
+   */
   private boolean replanned;
+  /** Detours planned since the path was last planned (see {@link #replanned}). */
+  private int detoursSincePlan;
+  /** The grid-sized cell it stood in at the last update (see {@link #update}), to check its sight of the waypoint. */
+  private long lastCell = Long.MIN_VALUE;
+  /**
+   * The pending plan is a corner re-plan (see {@link #update}): it keeps the progress counts, so walking back along the
+   * new path to where it lost sight of the waypoint is no progress and the watchdog still fires (#78, QA round 1).
+   */
+  private boolean cornerPlan;
+  /**
+   * Seconds before it may make another corner re-plan for the waypoint {@link #lostSight} (at most one per
+   * {@link #stuckTime} for the same waypoint).
+   */
+  private float cornerFor;
+  /** The waypoint whose sight the last corner re-plan lost. */
+  private final Vector3f lostSight = new Vector3f(Float.NaN);
+  /** {@link #nextToArrived} only counts agents it can walk straight to (set while {@link #joinsGroup} asks). */
+  private boolean reachableOnly;
   /** Seconds before it may search the detour's wider windows again, after they found no way round. */
   private float noWideFor;
   /** Times in a row the wider windows found no way round (see {@link #missedWide}). */
@@ -135,6 +170,8 @@ public class NavAgent extends Component {
   private float[] nearX = new float[8];
   private float[] nearZ = new float[8];
   private final Vector3f probe = new Vector3f();
+  /** Floor height of the waypoint it heads for this update (see {@link #onFloors}); NaN when not following a path. */
+  private float legFloor = Float.NaN;
   /** Way round standing agents, planned when stuck among them; empty when not detouring. */
   private final List<Vector3f> detour = new ArrayList<>();
   private int detourNext;
@@ -189,6 +226,8 @@ public class NavAgent extends Component {
     this.destination.set(target);
     this.hasDestination = true;
     this.needsPath = true;
+    this.cornerPlan = false;
+    this.cornerFor = 0f;
     this.arrived = false;
     this.waited = 0f;
     this.stalled = 0f;
@@ -261,7 +300,10 @@ public class NavAgent extends Component {
       this.radius = capsule != null ? capsule.radius : this.grid.settings().agentRadius;
     }
     final var t = entity().transform();
-    t.worldPosition(this.feet).sub(0f, this.footOffset, 0f);
+    // a character controller keeps its capsule a skin above the floor it stands on: the feet are on the floor, so the
+    // walkable checks below see a step down of up to the grid's step height as one (#67)
+    final float hover = body != null && body.isEnabled() ? Math.max(body.skinWidth, 0f) : 0f;
+    t.worldPosition(this.feet).sub(0f, this.footOffset + hover, 0f);
     this.grid.agents.track(this, this.feet.x, this.feet.z);
     if (!this.hasDestination) {
       if (this.yielding) {
@@ -277,6 +319,9 @@ public class NavAgent extends Component {
     this.sinceRepath += dt;
     if (this.noWideFor > 0f) {
       this.noWideFor -= dt;
+    }
+    if (this.cornerFor > 0f) {
+      this.cornerFor -= dt;
     }
     if (this.needsPath || this.repathInterval > 0f && this.sinceRepath >= this.repathInterval) {
       plan();
@@ -296,11 +341,33 @@ public class NavAgent extends Component {
     }
     final var target = this.path.get(this.next);
     final float distance = flat(target);
+    // pushed round a corner by the others (avoidance, or a capsule sliding along a wall): once the waypoint it heads
+    // for is out of walkable straight sight, plan from here (checked when it enters another cell; #78). Not from a
+    // cell off the walkable ones (a capsule pushed into a wall's margin), where no straight line is walkable: else it
+    // planned at every cell along a wall. At most once per stuckTime for the same lost waypoint, and keeping the
+    // progress counts: a leaver pushed beside a wall end by its group planned again and again, each new path led back
+    // through the same waypoint, and walking it counted as progress, so the watchdog never asked the group for room
+    // (QA round 1 on PR #83)
+    if (this.avoidOthers && this.detour.isEmpty()) {
+      final float cs = this.grid.settings().cellSize;
+      final long cell = (long) Math.floor(this.feet.x / cs) << 32 | (long) Math.floor(this.feet.z / cs) & 0xffffffffL;
+      if (cell != this.lastCell) {
+        this.lastCell = cell;
+        if ((this.cornerFor <= 0f || !this.lostSight.equals(target.x, target.y, target.z))
+            && this.grid.isWalkable(this.feet) && !this.grid.walkableLine(this.feet, target)) {
+          this.needsPath = true;
+          this.cornerPlan = true;
+          this.cornerFor = this.stuckTime;
+          this.lostSight.set(target);
+        }
+      }
+    }
     // the path ends on the centre of the destination's cell, up to 0.35 m from the destination itself: an avoiding
     // agent also stops within stopDistance of the destination, else an agent standing next to that centre could keep
     // it from getting within stopDistance of it for ever, though it stands on its destination (QA on PR #65)
     if (this.next == this.path.size() - 1 && (distance <= this.stopDistance
-        || this.avoidOthers && (atDestination(target) || nextToArrived(target, distance)))) {
+        || this.avoidOthers && (atDestination(target) || nextToArrived(target, distance)))
+        || this.avoidOthers && joinsGroup(target)) {
       this.hasDestination = false;
       this.arrived = true;
       this.leaving = false;
@@ -314,8 +381,11 @@ public class NavAgent extends Component {
     // and, when leaving a group, ask its members in the way to make room. Moving on the spot does not count as
     // progress.
     // closer to the destination than ever since it was set, or a good bit further along the way it follows (the
-    // detour, then the path) than since it was planned? Planning a new way, longer or not, is no progress; walking
-    // along one that first leads away from the destination (round a wall, out of a dead end) is
+    // detour, then the path) than ever since the path was planned? Planning a new way, longer or not, is no progress;
+    // walking along a path that first leads away from the destination (round a wall, out of a dead end) is, and so is
+    // walking the first detour planned since the path (a long way round a row next to a wall, #78). Later detours
+    // count from the best way before them: else planning detour after detour round a group and walking a bit of each
+    // counted as progress for ever and the watchdog never planned a straight way to the group (#72).
     final float left = (float) Math.hypot(this.destination.x - this.feet.x, this.destination.z - this.feet.z);
     final float way = wayLeft();
     if (this.replanned) {
@@ -340,6 +410,7 @@ public class NavAgent extends Component {
       this.watchdog += this.stuckTime * 0.5f;
       this.watchdogs++;
       this.needsPath = true;
+      this.cornerPlan = false;
       this.needsDetour = true;
       this.strict = true;
     }
@@ -356,6 +427,7 @@ public class NavAgent extends Component {
       final float before = this.sinceProgress;
       if ((this.sinceProgress += dt) > this.stuckTime) {
         this.needsPath = true; // pushed off the path or blocked: plan from here
+        this.cornerPlan = false;
         this.needsDetour = this.avoidOthers; // and round the agents standing in the way, if any
         this.sinceProgress = 0f;
       } else if (this.avoidOthers && before <= this.stuckTime * 0.5f && this.sinceProgress > this.stuckTime * 0.5f) {
@@ -373,7 +445,9 @@ public class NavAgent extends Component {
     // how long the chosen velocity is applied: a step, or less to stop on the target
     final float stepLen = Math.min(len, this.speed * dt) / this.speed;
     if (this.avoidOthers && this.speed > 0f) {
+      this.legFloor = target.y;
       avoid(walking ? dt : stepLen);
+      this.legFloor = Float.NaN;
     }
     this.velocity.set(this.move);
     if (this.move.x == 0f && this.move.z == 0f) {
@@ -406,7 +480,11 @@ public class NavAgent extends Component {
     this.next = this.path.size() > 1 ? 1 : 0;
     this.bestDistance = Float.MAX_VALUE;
     this.sinceProgress = 0f;
-    this.replanned = true;
+    if (!this.cornerPlan) {
+      this.replanned = true;
+      this.detoursSincePlan = 0;
+    }
+    this.cornerPlan = false;
     this.detourJoins = -1;
   }
 
@@ -542,7 +620,11 @@ public class NavAgent extends Component {
     this.detourJoins = !this.detour.isEmpty() && planner.reached() ? Math.min(k, this.path.size() - 1) : -1;
     if (!this.detour.isEmpty()) {
       this.detours++;
-      this.replanned = true;
+      // the first detour since the path was planned is the way it takes (round a row next to a wall, say): walking it
+      // is progress. Later ones count from the best way so far (#72, #78)
+      if (this.detoursSincePlan++ == 0) {
+        this.replanned = true;
+      }
     }
   }
 
@@ -926,8 +1008,7 @@ public class NavAgent extends Component {
       }
     }
     final boolean onGrid = this.grid.isWalkable(this.feet);
-    if (n == 0 && (!onGrid || this.grid.isWalkable(this.probe.set(this.feet.x + this.move.x * time, this.feet.y,
-        this.feet.z + this.move.z * time)))) {
+    if (n == 0 && (!onGrid || onFloors(this.feet.x + this.move.x * time, this.feet.z + this.move.z * time))) {
       return; // nobody near and the step stays on the walkable cells
     }
     if (n > MAX_NEIGHBOURS) { // the nearest ones: move them to the front
@@ -1047,7 +1128,57 @@ public class NavAgent extends Component {
         }
       }
     }
-    return !onGrid || this.grid.isWalkable(this.probe.set(nx, this.feet.y, nz));
+    return !onGrid || onFloors(nx, nz);
+  }
+
+  /**
+   * True if the feet at (x, z) stay on the walkable cells: on a floor within a step of the feet, or on a stair. A stair
+   * step is a floor of the cell next to the feet's that is within a step of the floor of the waypoint it heads for
+   * (the feet within two steps of that floor) and within a step of the floor of the feet's own cell or of a third
+   * cell, next to both, whose floor is within a step of the feet. A diagonal link of the grid may pass by a cell up to
+   * a step above one of its ends (so up to two steps above the other), and a capsule may hang on the edge of a higher
+   * step: an agent pushed there, as a character controller walking down stairs is, may still step down onto its way
+   * where the grid's links lead down too, at most two steps. A ledge with no step beside it, such as the open side of
+   * a walkway, is never stepped off (#67, QA on PR #81).
+   */
+  private boolean onFloors(float x, float z) {
+    if (this.grid.isWalkable(this.probe.set(x, this.feet.y, z))) {
+      return true;
+    }
+    final float leg = this.legFloor;
+    final float step = this.grid.settings().stepHeight;
+    if (Float.isNaN(leg) || Math.abs(this.feet.y - leg) > 2f * step) {
+      return false;
+    }
+    final float to = this.grid.floorHeight(this.probe.set(x, leg, z));
+    if (Float.isNaN(to)) {
+      return false;
+    }
+    // the cell the feet stand on (its centre) and where (x, z) lies from it, in cells
+    final var centre = this.grid.nearestWalkable(this.probe.set(this.feet), Float.NaN);
+    if (centre == null) {
+      return false;
+    }
+    final float cs = this.grid.settings().cellSize;
+    final int di = (int) Math.floor((x - centre.x) / cs + 0.5f);
+    final int dj = (int) Math.floor((z - centre.z) / cs + 0.5f);
+    if (Math.abs(di) > 1 || Math.abs(dj) > 1 || di == 0 && dj == 0) {
+      return false;
+    }
+    // the floor of the feet's cell (a capsule may hang above it, on the edge of a higher step) or of a cell next to
+    // both, within a step of the feet, that is a step from that floor: the stair the grid's links follow
+    for (int ai = -1; ai <= 1; ai++) {
+      for (int aj = -1; aj <= 1; aj++) {
+        if (ai == di && aj == dj || Math.abs(ai - di) > 1 || Math.abs(aj - dj) > 1) {
+          continue;
+        }
+        final float via = this.grid.floorHeight(this.probe.set(centre.x + ai * cs, this.feet.y, centre.z + aj * cs));
+        if (!Float.isNaN(via) && Math.abs(via - to) <= step) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   /**
@@ -1112,6 +1243,74 @@ public class NavAgent extends Component {
       final float gx = this.other.x - goal.x;
       final float gz = this.other.z - goal.z;
       if (gx * gx + gz * gz < distance * distance) {
+        if (this.reachableOnly) {
+          this.probe.set(this.other.x, this.feet.y, this.other.z);
+          if (!this.grid.walkableLine(this.feet, this.probe)) {
+            continue;
+          }
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * True if it is stuck next to its group and joins it where it stands (#72, #78). Only once it has got neither closer
+   * to its destination nor along its way for {@link #stuckTime} (the watchdog's time, see {@link #update}), and only
+   * on the floor it stands on:
+   * <ul>
+   * <li>before its last leg: an agent that has arrived at its destination stands within the two radii and
+   * {@link #waypointRadius} of the waypoint it heads for (the group stands on it), it can walk straight to that
+   * waypoint (from which its path leads on to the end), and it stands within {@link #stopDistance} of the edge of an
+   * agent that has arrived at its destination, stands nearer the path's end and that it can walk straight to;</li>
+   * <li>on its last leg: it can walk straight to the path's end and stands within {@link #stopDistance} of the edge of
+   * an agent that has arrived at its destination, also one further from the end than itself (the group stands round
+   * it).</li>
+   * </ul>
+   * An agent that still gets along its way, or whose waypoint is free, walks on: a group arriving in single file round
+   * a wall end does not stop as a queue down the path. Never next to an agent across a wall or on another floor.
+   */
+  private boolean joinsGroup(Vector3f target) {
+    if (this.stalled < this.stuckTime) {
+      return false;
+    }
+    final var end = this.path.get(this.path.size() - 1);
+    if (this.next == this.path.size() - 1) {
+      return nextToArrived(target, Float.MAX_VALUE) && this.grid.walkableLine(this.feet, target);
+    }
+    if (!waypointTaken(target) || !this.grid.walkableLine(this.feet, target)) {
+      return false;
+    }
+    this.reachableOnly = true;
+    final boolean joins = nextToArrived(end, flat(end));
+    this.reachableOnly = false;
+    return joins;
+  }
+
+  /**
+   * True if an agent that has arrived at (about) this one's destination stands within the two radii and
+   * {@link #waypointRadius} of {@code waypoint}, on its floor: it cannot get to it, or only by pushing past that agent.
+   */
+  private boolean waypointTaken(Vector3f waypoint) {
+    this.neighbours.clear();
+    final float wr = Math.max(this.waypointRadius, 0f);
+    this.grid.agents.near(this, waypoint.x, waypoint.z, this.radius + this.grid.agents.maxRadius() + wr,
+        this.neighbours);
+    final float floor = this.grid.settings().agentHeight;
+    for (int i = 0; i < this.neighbours.size(); i++) {
+      final var a = this.neighbours.get(i);
+      if (!gatheredAtMine(a)) {
+        continue;
+      }
+      a.flatPosition(this.other);
+      if (Math.abs(this.other.y - waypoint.y) >= floor) {
+        continue;
+      }
+      final float reach = this.radius + a.radius + wr;
+      final float dx = this.other.x - waypoint.x;
+      final float dz = this.other.z - waypoint.z;
+      if (dx * dx + dz * dz <= reach * reach) {
         return true;
       }
     }

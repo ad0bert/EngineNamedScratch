@@ -16,15 +16,18 @@ Linux.
 
 ## Current focus (next releases)
 - [ ] Close the most painful "Known limitations" in README.md, in this order:
-  1. Terrain splatting: a built-in splat shader and a `Terrain.build` option (#57).
+  1. Fix what v0.14.0 shipped broken: agents gathering next to a wall end circling their group (#72), each splat
+     terrain keeping its own splat map (#68), then the side effects of the gathering fix (#78: a turn-back round a
+     row next to a long wall, groups stopping as queues).
   2. Heightfield colliders for terrain (instead of triangle meshes): the collider (#66), then navigation baking and
-     `Terrain.build` using it.
-  3. Navigation avoidance edge cases next to walls: agents re-planning away from detours round short walls
-     (#58), then character controller capsules popping onto each other and wall tops (#59).
+     `Terrain.build` using it (#79), bringing the demo's first-frame navigation bake (about 5 s since #70) back down.
+  3. Character controller and navigation edge cases: capsules walking down stairs (#67) and sliding along walls that
+     are not axis-aligned (#69), capsule agents freezing next to a wall on a detour (#80).
   Done: nav agents avoiding each other and UI text wrapping (v0.11.0); splat weights by height and slope (#48),
-  `isReachable` agreeing with `findPath` (#47) and detours next to wall ends (#39) (v0.13.0).
+  `isReachable` agreeing with `findPath` (#47) and detours next to wall ends (#39) (v0.13.0); built-in terrain splat
+  shader (#57), detours round short walls (#58) and capsules no longer popping onto each other (#59) (v0.14.0).
 - [x] Make the networking from v0.10.0 easy to adopt: a small multiplayer example and docs (v0.11.0: co-op example
-      in `demo` and "Multiplayer quick start" in README; clearer errors in v0.12.0, follow-up #49)
+      in `demo` and "Multiplayer quick start" in README; clearer errors in v0.12.0; follow-up #49 parked)
 - [ ] Keep `mvn test` fast and GPU-free; every new feature testable headless
 
 ## Success criteria

@@ -11,6 +11,7 @@ import java.util.Map;
 import java.util.Random;
 
 import org.joml.Vector3f;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 import engine.ecs.ComponentUpdateSystem;
@@ -125,17 +126,32 @@ class NavWallEndTest {
       }
     }
 
-    /** {@code n} agents from 6 m round {@code goal} (the first at {@code offset} radians) gathered there. */
-    List<NavAgent> gathered(int n, double offset, Vector3f goal) {
+    /** {@code n} agents standing 6 m round {@code goal} (the first at {@code offset} radians), in the scene. */
+    List<NavAgent> placed(int n, double offset, Vector3f goal) {
       final List<NavAgent> group = new ArrayList<>();
       for (int i = 0; i < n; i++) {
         final var p = floorPoint(goal, 6f, Math.PI * 2.0 * i / n + offset);
         group.add(agent(p.x, p.z));
       }
       this.scene.flush();
+      return group;
+    }
+
+    /**
+     * {@code n} agents from 6 m round {@code goal} (the first at {@code offset} radians) gathered there; checks that
+     * every one of them arrived within 30 s (#72), naming {@code name} (the seed) and the first one left out.
+     */
+    List<NavAgent> gathered(String name, int n, double offset, Vector3f goal) {
+      final var group = placed(n, offset, goal);
       group.forEach(a -> a.setDestination(goal));
       for (int s = 0; s < 1800 && !group.stream().allMatch(NavAgent::hasArrived); s++) {
         step(List.of());
+      }
+      for (int i = 0; i < n; i++) {
+        final var a = group.get(i);
+        assertTrue(a.hasArrived(), name + ": agent " + i + " of " + n + " has not joined its group at " + goal
+            + " after 30 s, it stands at " + a.entity().transform().position() + " (" + a.watchdogs
+            + " watchdog re-plans, " + a.detours + " detours)");
       }
       return group;
     }
@@ -145,13 +161,15 @@ class NavWallEndTest {
 
   /**
    * A group of 6 or 12 (by {@code seed}) gathered next to the wall end leaves for floor points 5 m away, one at a time
-   * or all together; returns the world after checking that, without controllers, all of them got there.
+   * or all together; returns the world after checking that all of them got there (one at a time: each within 15 s on
+   * its own, before the next one starts; all together: within 30 s).
    */
   private static World leave(boolean controllers, boolean together, long seed) {
     final var rnd = new Random(seed);
     final var w = new World(controllers);
     final var goal = GOALS[(int) (seed % GOALS.length)];
-    final var group = w.gathered(rnd.nextBoolean() ? 6 : 12, rnd.nextDouble() * 6.0, goal);
+    final var group = w.gathered("seed " + seed + ", controller " + controllers, rnd.nextBoolean() ? 6 : 12,
+        rnd.nextDouble() * 6.0, goal);
     final List<NavAgent> order = new ArrayList<>(group);
     Collections.shuffle(order, rnd);
     final String name = "seed " + seed + (together ? ", all together" : ", one at a time") + ", controller "
@@ -162,11 +180,15 @@ class NavWallEndTest {
         w.step(group);
       }
     } else {
+      // each leaver gets out within 15 s on its own, before the next one starts (#78: a leaver stuck at the wall end
+      // got free only once the next leavers moved the group, so a check at the end did not see it)
       for (final var a : order) {
         a.setDestination(w.floorPoint(goal, 5f, rnd.nextDouble() * Math.PI * 2.0));
         for (int s = 0; s < 900 && !a.hasArrived(); s++) {
           w.step(List.of(a));
         }
+        assertTrue(a.hasArrived(), name + ": agent " + group.indexOf(a) + " got out within 15 s on its own, it stands at "
+            + a.entity().transform().position() + " (" + a.plans + " plans, " + a.watchdogs + " watchdog re-plans)");
       }
     }
     assertTrue(group.stream().allMatch(NavAgent::hasArrived), name + ": all got out");
@@ -202,6 +224,40 @@ class NavWallEndTest {
   }
 
   @Test
+  void theLeavingSeedsQAFoundOnPr77ArriveInTime() {
+    // QA on PR #77, finding 2: seed 89 with a controller, all together (a leaver pushed round the wall end slid down
+    // the far side of the wall towards its destination and stayed there, 2 leavers out after 150 s), and seeds 232
+    // and 397 without one (23-25 s instead of 9 s). leave() allows 15 s per agent one at a time, 30 s all together.
+    // QA round 1 on PR #83, bug 1: the corner re-plan trapped a leaver at the wall end in a 0.7 s loop, one at a time
+    // (seeds 232, 257 and 397 without a controller; 8, 232 and 349 with one), each loop counting as progress
+    for (final boolean together : new boolean[] { false, true }) {
+      for (final long seed : new long[] { 89, 232, 257, 397 }) {
+        leave(false, together, seed);
+      }
+      for (final long seed : new long[] { 8, 89, 232, 349 }) {
+        leave(true, together, seed);
+      }
+    }
+  }
+
+  @Test
+  @Disabled("about 40 s; run by hand: -Djunit.jupiter.conditions.deactivate=org.junit.*DisabledCondition")
+  void agentsLeavingAGroupArriveOverAllSeeds() {
+    // #78 criterion 6: seeds 1-400 without a controller and 1-100 with one, one at a time and all together. Seed 369
+    // without a controller, one at a time, is left out: a leaver stays shut in by its group there on v0.14.0 too
+    for (final boolean together : new boolean[] { false, true }) {
+      for (long seed = 1; seed <= 400; seed++) {
+        if (seed != 369 || together) {
+          leave(false, together, seed);
+        }
+      }
+      for (long seed = 1; seed <= 100; seed++) {
+        leave(true, together, seed);
+      }
+    }
+  }
+
+  @Test
   void anAgentStopsAtItsDestinationWhenAnotherStandsByTheCentreOfItsCell() {
     // the path ends on the centre of the destination's cell (2.25, 2.25), 0.28 m from the destination (2.05, 2.05);
     // an agent standing at (2.5, 2.5) is 0.35 m from that centre, so the walker cannot get within stopDistance of the
@@ -221,6 +277,90 @@ class NavWallEndTest {
       assertTrue(walker.hasArrived(), "controller " + controllers + ": it arrives, stands at " + p);
       assertTrue(Math.hypot(p.x - destination.x, p.z - destination.z) <= walker.stopDistance + 1e-4,
           "controller " + controllers + ": within stopDistance of its destination, at " + p);
+    }
+  }
+
+  // ---- #72: gathering next to the wall end ------------------------------------------------------------------------
+
+  /** The group of {@code seed} (as in {@link #leave}) gathered next to the wall end; checks that all arrived. */
+  private static List<NavAgent> gather(boolean controllers, long seed) {
+    final var rnd = new Random(seed);
+    final var w = new World(controllers);
+    return w.gathered("seed " + seed + ", controller " + controllers, rnd.nextBoolean() ? 6 : 12,
+        rnd.nextDouble() * 6.0, GOALS[(int) (seed % GOALS.length)]);
+  }
+
+  @Test
+  void agentsGatheringNextToAWallEndAllJoinTheirGroupOverManySeeds() {
+    // QA round 2 on PR #65, bug A: an agent planned a new short detour round its group about every 1.2 s and walked
+    // part of it, which counted as progress, so the watchdog never planned a straight way to the group (seed 349
+    // without a controller; 98, 114, 145, 150 with one)
+    for (long seed = 1; seed <= 400; seed++) {
+      gather(false, seed);
+    }
+    for (long seed = 1; seed <= 100; seed++) {
+      gather(true, seed);
+    }
+  }
+
+  @Test
+  void anAgentWhoseWaypointTheGroupStandsOnJoinsTheGroup() {
+    // seed 349 without a controller: agent 2 headed for a waypoint, (0.75, 0.75), where agent 1 had arrived, and went
+    // round the group again and again 1.28 m from the goal (on v0.14.0 for good). It is not on its last leg, but it
+    // stands next to an agent that arrived at its destination and can walk straight to the path's end: it joins them
+    final var w = new World(false);
+    final var rnd = new Random(349);
+    final var group = w.gathered("seed 349", rnd.nextBoolean() ? 6 : 12, rnd.nextDouble() * 6.0, GOALS[1]);
+    final var joined = group.get(2);
+    assertTrue(joined.hasArrived() && w.steps <= 10 * 60, "agent 2 joined its group within 10 s: " + w.steps / 60f
+        + " s, " + joined.detours + " detours, " + joined.watchdogs + " watchdog re-plans");
+  }
+
+  @Test
+  void theWatchdogPlansAgainForAnAgentThatOnlyPlansNewDetours() {
+    // the same layout, but agent 2 has stopDistance 0, so it cannot stop next to the group and keeps going round it.
+    // Planning a new detour and walking part of it is no progress towards the destination: the watchdog plans again
+    // within a few stuckTimes. On v0.14.0 every new detour started the way's progress again (27 detours in 30 s, the
+    // path never planned again, watchdogs 0)
+    final var w = new World(false);
+    final var rnd = new Random(349);
+    final var group = w.placed(rnd.nextBoolean() ? 6 : 12, rnd.nextDouble() * 6.0, GOALS[1]);
+    final var stuck = group.get(2);
+    stuck.stopDistance = 0f;
+    group.forEach(a -> a.setDestination(GOALS[1]));
+    for (int s = 0; s < 10 * 60 && stuck.watchdogs == 0; s++) {
+      w.step(List.of());
+    }
+    assertTrue(stuck.watchdogs > 0, "the watchdog planned again within 10 s (" + stuck.detours + " detours, at "
+        + stuck.entity().transform().position() + ")");
+  }
+
+  @Test
+  void agentsArrivingInSingleFileRoundTheWallEndGatherRoundTheGoal() {
+    // QA on PR #77, finding 3: an agent that touched an arrived one before its last leg stopped there, so a group
+    // coming round a wall end in single file stopped as a queue back along the path (here up to 6.3 m from the goal,
+    // and some never arrived). 12 agents in a column along the west side of the wall, the goal just round its end
+    // with free floor all round: every agent stands within 3 m of it
+    final var goal = new Vector3f(0.75f, 0f, 0.75f);
+    for (final boolean controllers : new boolean[] { false, true }) {
+      final var w = new World(controllers);
+      final List<NavAgent> group = new ArrayList<>();
+      for (int i = 0; i < 12; i++) {
+        group.add(w.agent(-0.9f, -1f - 0.7f * i));
+      }
+      w.scene.flush();
+      group.forEach(a -> a.setDestination(goal));
+      for (int s = 0; s < 1800 && !group.stream().allMatch(NavAgent::hasArrived); s++) {
+        w.step(List.of());
+      }
+      for (int i = 0; i < group.size(); i++) {
+        final var a = group.get(i);
+        final var p = a.entity().transform().position();
+        final double d = Math.hypot(p.x - goal.x, p.z - goal.z);
+        final String name = "controller " + controllers + ", agent " + i + " at " + p;
+        assertTrue(a.hasArrived(), name + ": has arrived within 30 s");
+        assertTrue(d <= 3.0, name + ": stands " + d + " m from the goal");
+      }
     }
   }
 

@@ -11,6 +11,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 import engine.audio.AudioBackend;
@@ -125,8 +126,11 @@ public class ResourceManager {
   /**
    * Like {@link #texture(String, ImageData)} with explicit storage and sampling, e.g.
    * {@link TextureOptions#DATA_CLAMPED} for a map that covers an area once (a splat map).
+   *
+   * @throws NullPointerException if {@code options} is null
    */
   public GpuTexture texture(String key, ImageData image, TextureOptions options) {
+    Objects.requireNonNull(options, "options");
     return this.textures.computeIfAbsent(key, k -> remember(this.backend.createTexture(image, options), k));
   }
 

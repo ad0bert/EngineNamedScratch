@@ -1,6 +1,7 @@
 package engine.render;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.function.Function;
 
 import engine.ecs.Scene;
@@ -32,8 +33,11 @@ public interface RenderBackend {
   /**
    * A texture stored and sampled as {@code options} say (colour or data, repeating or clamped, with or without
    * mipmaps). The default implementation honours only {@link TextureOptions#srgb()}; the OpenGL backend honours all.
+   *
+   * @throws NullPointerException if {@code options} is null
    */
   default GpuTexture createTexture(ImageData image, TextureOptions options) {
+    Objects.requireNonNull(options, "options");
     return createTexture(image, options.srgb());
   }
 

@@ -223,7 +223,10 @@ The simple way: give `Terrain.Settings.splat` the layers' textures and rules, an
 with the built-in splat shader (`Terrain.SPLAT_SHADER`). Each layer repeats every `Settings.textureSize` metres; the
 splat map is uploaded clamped to the edge and without mipmaps (`TextureOptions.DATA_CLAMPED`), so it neither bleeds
 over the terrain's edges nor blurs in the distance. The material's colour tints the layers and its lighting model
-applies (pbr, roughness, specular...); its texture and maps are not used.
+applies (pbr, roughness, specular...); its texture and maps are not used. A splat terrain draws with its own copy of
+the material (with the splat shader, its splat map and its size in `params`); the material you pass is not changed,
+so one material can serve several terrains, each with its own splat map. To change the terrain's material after the
+build, change `MeshRenderer.material` of one of its chunks (the children of the returned root; they share the copy).
 
 ```java
 var settings = new Terrain.Settings();
@@ -258,8 +261,11 @@ uniform int uRows;
 uniform float uSpacing;
 uniform float uTextureSize;
 
-vec2 splatUv = (vUv * uTextureSize / uSpacing + 0.5) / vec2(uColumns, uRows);  // chunk uv -> texel centre
-vec4 w = texture(uSplat, splatUv);                                            // layer weights, sum 1
+void main() {
+  vec2 splatUv = (vUv * uTextureSize / uSpacing + 0.5) / vec2(uColumns, uRows);  // chunk uv -> texel centre
+  vec4 w = texture(uSplat, splatUv);                                            // layer weights, sum 1
+  // ... blend your layers by w, light and write the colour
+}
 ```
 
 `shaders/terrain_splat.frag` in the engine jar is a complete example. A main-pass shader that includes only
@@ -708,14 +714,23 @@ and movement, lag compensation and security, and `docs/design/networking.md` for
   stays clear of its nearest neighbours longest while turning least, never comes closer to another agent than their
   `radius`es together and, once it stands on a walkable cell, never steps off the walkable cells (every update
   checks where its step ends, also with no neighbour near; a `CharacterController` can still be pushed by physics,
-  e.g. by another capsule); neighbours come from buckets, not an all-pairs loop.
+  e.g. by another capsule); neighbours come from buckets, not an all-pairs loop. Its feet are on the floor (for a
+  `CharacterController`, its capsule's lower end less the `skinWidth` it hovers). On stairs a step may also go down
+  more than a step height, at most two, onto a floor within a step height of the waypoint it heads for, where a stair
+  step next to both cells bridges the drop (as the grid's links do), so a capsule walking down stairs can step off the
+  side of a step onto its path instead of standing on the step; a ledge with no step beside it, such as the open side
+  of a walkway, is never stepped off.
   Avoidance is per `NavGrid`: agents on different grids ignore each other. Agents sent to the same spot gather
   round it: one that comes within `stopDistance` of an agent that already arrived there has arrived too, instead of
-  circling it. An agent stuck among agents that stand still plans a short detour round them on a fine lattice (every
-  straight leg is checked against each cell it crosses, so it does not cut the corner of a wall's margin, and it
-  never ends behind a wall it cannot see its path through), and one leaving a group it gathered with that is shut
-  in asks the agents of that group in its way to step aside (a little, staying arrived); newcomers never make a group
-  move. Set `avoidOthers = false` for the old behaviour of walking the path as if alone.
+  circling it; one stuck next to the group for `stuckTime` joins it too when the group stands on the waypoint it heads
+  for (or round it on its last leg), so a group arriving in single file round a wall end gathers round the spot
+  instead of stopping as a queue. An agent pushed round a corner by the others plans again once it cannot walk
+  straight to its next waypoint from a walkable cell (at most once per `stuckTime` for the same waypoint; walking
+  back along that plan is no progress, so the watchdog still asks a group for room). An agent stuck among agents that stand still plans a short detour round them on a
+  fine lattice (every straight leg is checked against each cell it crosses, so it does not cut the corner of a
+  wall's margin, and it never ends behind a wall it cannot see its path through), and one leaving a group it
+  gathered with that is shut in asks the agents of that group in its way to step aside (a little, staying arrived);
+  newcomers never make a group move. Set `avoidOthers = false` for the old behaviour of walking the path as if alone.
 - **Loop:** fixed-timestep updates with render interpolation between the last two steps.
 - **Input:** keys, mouse, text and up to four gamepads (JInput; radial stick and trigger dead zones, connect and
   disconnect, rumble where JInput finds motors), with actions bound to keys, gamepad buttons and gamepad axes at
@@ -866,8 +881,12 @@ or `engine.audio().play(clip, position)` for one-shots. Animation: `entity.add(n
   with a mesh or another heightfield.
 - Terrain splatting blends at most four layers with one colour texture each: no normal or roughness maps per layer,
   no triplanar mapping (steep slopes stretch the layers), and every chunk of a terrain shares one material. More
-  needs a shader of your own (see Terrain splatting). Terrain chunks are generated meshes without resource keys, so scene files leave them out: build the terrain again
-  when loading.
+  needs a shader of your own (see Terrain splatting). Terrain chunks are generated meshes without resource keys, so
+  scene files leave them out: build the terrain again when loading. Each `Terrain.build` uploads new chunk
+  meshes and, with a splat, a new splat map (columns x rows x 4 bytes, 1 MB for 512 x 512 samples); rebuilding a
+  terrain does not free the old ones, they stay in GPU memory until `ResourceManager.dispose()`. Build a terrain once,
+  or build it inside a `ResourceManager.openScope()` and close that scope (after removing the terrain's entities)
+  before building it again; there is no release of a single mesh or texture.
 - Navigation grids are 2.5D: walkable heights are sampled at cell centres (a cell is walkable if its centre is and
   the agent fits there), so narrow gaps smaller than a cell may close, and jumps or drops are not links in the graph.
   Baking is synchronous and costs about a millisecond per 40 cells (about 1.5 s for the demo's 240 x 260 cells over
