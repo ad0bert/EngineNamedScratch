@@ -10,6 +10,7 @@ import org.joml.Vector3f;
 import engine.ecs.Scene;
 import engine.physics.CharacterController;
 import engine.physics.Collider;
+import engine.physics.HeightfieldCollider;
 import engine.physics.MeshCollider;
 import engine.physics.PhysicsSystem;
 import engine.physics.Rigidbody;
@@ -176,8 +177,10 @@ public class NavGrid {
           }
           final var h = hit.get();
           final float surface = h.point().y;
-          if (!(h.collider() instanceof MeshCollider)) {
-            passed.add(h.collider()); // a convex solid has one top along a vertical line; look below it next
+          // a convex solid has one top along a vertical line: look below it next; a triangle surface (a mesh, a
+          // heightfield such as a terrain chunk) may have more of itself below
+          if (!(h.collider() instanceof MeshCollider || h.collider() instanceof HeightfieldCollider)) {
+            passed.add(h.collider());
           }
           y = surface - 1e-3f;
           if (h.distance() <= 0f || h.normal().y < cos) {

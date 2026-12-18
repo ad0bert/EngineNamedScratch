@@ -2,12 +2,14 @@ package engine.terrain;
 
 import org.joml.Vector3f;
 
+import engine.physics.HeightfieldCollider;
 import engine.render.ImageData;
 
 /**
  * A grid of heights: {@code columns} samples along X and {@code rows} along Z, {@code spacing} metres apart, the first
  * at the origin. {@link #heightAt} interpolates between them (the two triangles of each cell, as the mesh and the
  * collider of a {@link Terrain} have them). Made from a function, an image, or the built-in fractal noise.
+ * {@link #collider()} turns it into a {@link HeightfieldCollider} with the same surface.
  */
 public final class Heightfield {
   /** Height in metres at a point of the plane (local metres from the first sample). */
@@ -156,6 +158,46 @@ public final class Heightfield {
       return h00 + (sample(c + 1, r) - h00) * fx + (h11 - sample(c + 1, r)) * fz;
     }
     return h00 + (sample(c, r + 1) - h00) * fz + (h11 - sample(c, r + 1)) * fx;
+  }
+
+  /**
+   * A collider with this field's surface: a {@link HeightfieldCollider} of the same columns, rows, spacing and
+   * heights (copied, so the field and the collider do not share memory). Put it on a static entity at the field's
+   * origin; a raycast straight down at local (x, z) inside the field then hits at {@link #heightAt}.
+   *
+   * <pre>{@code
+   * var field = Heightfield.generate(129, 129, 1.5f, (x, z) -> 8f * Heightfield.fbm(x, z, 0.02f, 4, 7L));
+   * var ground = new Entity("ground");
+   * ground.add(field.collider());
+   * scene.add(ground);
+   * }</pre>
+   */
+  public HeightfieldCollider collider() {
+    return collider(0, 0, this.columns - 1, this.rows - 1);
+  }
+
+  /**
+   * A collider with the surface of {@code cellsX x cellsZ} cells from sample ({@code column}, {@code row}): a
+   * {@link HeightfieldCollider} of {@code cellsX + 1} columns and {@code cellsZ + 1} rows with this field's spacing,
+   * its first sample at the collider's origin. Put it at local ({@code column * spacing}, 0, {@code row * spacing})
+   * of the field, as {@link Terrain#build} does for each chunk; neighbouring pieces share their edge samples.
+   *
+   * @throws IllegalArgumentException if the cells are not inside the field or {@code cellsX} or {@code cellsZ} is
+   *                                  below 1
+   */
+  public HeightfieldCollider collider(int column, int row, int cellsX, int cellsZ) {
+    if (cellsX < 1 || cellsZ < 1 || column < 0 || row < 0 || column + cellsX > this.columns - 1
+        || row + cellsZ > this.rows - 1) {
+      throw new IllegalArgumentException("cells " + cellsX + " x " + cellsZ + " from sample (" + column + ", " + row
+          + ") are not inside the " + this.columns + " x " + this.rows + " heightfield");
+    }
+    final int nx = cellsX + 1;
+    final int nz = cellsZ + 1;
+    final float[] h = new float[nx * nz];
+    for (int j = 0; j < nz; j++) {
+      System.arraycopy(this.heights, (row + j) * this.columns + column, h, j * nx, nx);
+    }
+    return new HeightfieldCollider(nx, nz, this.spacing, h);
   }
 
   /** The smooth normal at sample (column, row), from the heights around it. */

@@ -281,22 +281,27 @@ same surface as a `MeshCollider` over `Terrain.chunkMesh` (two triangles per cel
 work on it the same way, but a 513 x 513 field takes about 1 MB instead of about 65 MB with the mesh's vertices,
 indices and bounding tree. Queries find their cells from the grid: a ray walks the cells under it. It is one-sided
 (solid from above, +Y in the entity's space), for static entities; the entity may be moved, turned and scaled.
+`NavGrid` bakes on it like on a mesh. A ray lying in the surface (within about 1e-5 m, such as a line of sight along
+tilted flat ground) may or may not hit; queries use scratch values kept in the collider, so do not query one collider
+from several threads at once (the same holds for `MeshCollider`).
+
+`Heightfield.collider()` makes one with the field's columns, rows, spacing and heights (copied);
+`Heightfield.collider(column, row, cellsX, cellsZ)` makes one for a block of cells, placed at
+(column * spacing, 0, row * spacing) of the field. From your own heights:
+`new HeightfieldCollider(columns, rows, spacing, heights)` (row by row, the row index along Z).
 
 ```java
 var field = Heightfield.generate(257, 257, 2f, (x, z) -> 30f * Heightfield.fbm(x, z, 0.004f, 5, 7L));
-float[] heights = new float[field.columns() * field.rows()];
-for (int r = 0; r < field.rows(); r++) {
-  for (int c = 0; c < field.columns(); c++) {
-    heights[r * field.columns() + c] = field.sample(c, r);
-  }
-}
 var ground = new Entity("ground");
-ground.add(new HeightfieldCollider(field.columns(), field.rows(), field.spacing(), heights));
+ground.add(field.collider());
 scene.add(ground);
 ```
 
-`Terrain.build` still adds `MeshCollider`s to its chunks (set `Settings.colliders = false` and add a heightfield
-collider as above instead), and `NavGrid` does not bake heightfield colliders yet (see Known limitations).
+`Terrain.build` gives each chunk a `HeightfieldCollider` of its cells (`Heightfield.collider(c0, r0, w, d)`; chunks
+share their edge samples). For a `MeshCollider` instead, as `Terrain.build` gave its chunks before 0.15, set
+`Settings.colliders = false` and add one to each chunk yourself from the full-detail mesh without skirts:
+`chunk.add(new MeshCollider(Terrain.chunkMesh(field, c0, r0, w, d, 1, settings.textureSize, 0f)))`, where the chunk
+starts at sample (c0, r0) and has w x d cells (its local position is (c0 * spacing, 0, r0 * spacing)).
 
 ### Structuring a game
 
@@ -690,9 +695,9 @@ and movement, lag compensation and security, and `docs/design/networking.md` for
   otherwise.
 - **Terrain:** a `Heightfield` (from a function, an image or the built-in fractal noise `Heightfield.fbm`) becomes
   chunked `Terrain` entities: smooth-normal meshes in metres-based uvs for tiling textures, coarser levels of detail
-  every second and fourth sample with skirts against cracks, and full-detail `MeshCollider`s, so physics, character
-  controllers and navigation walk on it. `SplatMap` turns height and slope rules (`SplatRule`) into an RGBA weight map
-  for up to four texture layers, which `Terrain.Settings.splat` blends with a built-in splat shader.
+  every second and fourth sample with skirts against cracks, and full-detail `HeightfieldCollider`s, so physics,
+  character controllers and navigation walk on it. `SplatMap` turns height and slope rules (`SplatRule`) into an RGBA
+  weight map for up to four texture layers, which `Terrain.Settings.splat` blends with a built-in splat shader.
 - **Navigation:** `NavGrid` bakes where an agent of a given radius, height, step and slope can walk from the static
   colliders (up to four floors per cell, so bridges and storeys work), finds paths with A* (no corner cutting) and
   straightens them; regions can be baked again and cells blocked at run time. Walkable floors are labelled into
@@ -871,25 +876,23 @@ or `engine.audio().play(clip, position)` for one-shots. Animation: `entity.add(n
   the step. A `CharacterController` stays upright (it turns only about Y), takes the ground's motion at the point it
   stands on but not its turn, and is seen by bodies as a static collider moved by code, so it pushes them only
   through `mass`, while bodies that run into it meet an immovable wall.
-- Heightfield colliders: `Terrain.build` does not use them yet (it gives its chunks triangle-mesh colliders, which
-  cost more memory than the heights), and `NavGrid` does not bake them yet (it bakes mesh colliders only). A
-  `HeightfieldCollider` has no holes, no per-cell materials and no changing of heights after it is made, is not saved
-  in scene files, belongs on static entities (not on moving rigidbodies) and never collides with a mesh or another
-  heightfield.
+- Heightfield colliders: a `HeightfieldCollider` has no holes, no per-cell materials and no changing of heights after
+  it is made, is not saved in scene files, belongs on static entities (not on moving rigidbodies) and never collides
+  with a mesh or another heightfield.
 - Terrain splatting blends at most four layers with one colour texture each: no normal or roughness maps per layer,
   no triplanar mapping (steep slopes stretch the layers), and every chunk of a terrain shares one material. More
   needs a shader of your own (see Terrain splatting). Terrain chunks are generated meshes without resource keys, so
-  scene files leave them out: build the terrain again when loading. Its colliders are triangle meshes (no dedicated
-  heightfield shape), which costs more memory than the heights themselves. Each `Terrain.build` uploads new chunk
+  scene files leave them out: build the terrain again when loading. Each `Terrain.build` uploads new chunk
   meshes and, with a splat, a new splat map (columns x rows x 4 bytes, 1 MB for 512 x 512 samples); rebuilding a
   terrain does not free the old ones, they stay in GPU memory until `ResourceManager.dispose()`. Build a terrain once,
   or build it inside a `ResourceManager.openScope()` and close that scope (after removing the terrain's entities)
   before building it again; there is no release of a single mesh or texture.
 - Navigation grids are 2.5D: walkable heights are sampled at cell centres (a cell is walkable if its centre is and
   the agent fits there), so narrow gaps smaller than a cell may close, and jumps or drops are not links in the graph.
-  Baking is synchronous and costs about a millisecond per 10 cells (1.6 s for the demo's 120 x 120 cells in the CI
-  container). Agent avoidance is local steering among agents only (not dynamic bodies or the player): agents can
-  still block narrow passages, a spot taken by an agent that is not gathered there (one sent elsewhere, or with no
+  Baking is synchronous and costs about a millisecond per 40 cells (about 1.5 s for the demo's 240 x 260 cells over
+  the field and the hills, the first bake of the run in the cloud container). Agent avoidance is local steering among
+  agents only (not dynamic bodies or the player): agents can still block narrow passages,
+  a spot taken by an agent that is not gathered there (one sent elsewhere, or with no
   destination) is still out of reach, agents meeting at a point gather in arrival order rather than in a formation,
   and a dense crowd may wait or re-plan rather than flow. A gathered group keeps counting as gathered when the agent
   on the goal leaves (a newcomer stops next to the group, not on the free goal). Agents only make room for one of

@@ -378,13 +378,18 @@ class HeightfieldColliderTest {
   }
 
   /**
-   * Casts every ray (world origin and direction) at both colliders. Returns {heightfield misses, mesh misses, rays the
-   * mesh hits and the heightfield misses}; fails if a ray hits both at different distances.
+   * Casts every ray (world origin and direction) at both colliders of field {@code f}. Returns {heightfield misses,
+   * mesh misses, rays the mesh hits and the heightfield misses, rays the heightfield hits and the mesh misses at a
+   * point more than 1e-4 m (local) off the surface}; fails if a ray hits both at different distances.
    */
-  private int[] countMisses(Collider hf, Collider mesh, List<float[]> rays, float maxDistance) {
+  private int[] countMisses(HeightfieldCollider hf, Collider mesh, Heightfield f, List<float[]> rays,
+      float maxDistance) {
+    final var toLocal = hf.entity().transform().worldMatrix(new org.joml.Matrix4f()).invert();
     int hfMisses = 0;
     int meshMisses = 0;
     int lost = 0;
+    int extra = 0;
+    int extraOnSurface = 0;
     for (final float[] ray : rays) {
       final var o = new Vector3f(ray[0], ray[1], ray[2]);
       final var d = new Vector3f(ray[3], ray[4], ray[5]).normalize();
@@ -393,15 +398,24 @@ class HeightfieldColliderTest {
       hfMisses += a.isPresent() ? 0 : 1;
       meshMisses += b.isPresent() ? 0 : 1;
       lost += b.isPresent() && a.isEmpty() ? 1 : 0;
+      if (a.isPresent() && b.isEmpty()) {
+        final var p = toLocal.transformPosition(new Vector3f(a.get().point()));
+        if (Math.abs(p.y - f.heightAt(p.x, p.z)) <= 1e-4f) {
+          extraOnSurface++;
+        } else {
+          extra++;
+        }
+      }
       if (a.isPresent() && b.isPresent()) {
         assertEquals(b.get().distance(), a.get().distance(), 1e-3f * Math.max(1f, b.get().distance()),
             "ray " + o + " " + d);
       }
     }
-    System.out.printf("%d rays: heightfield misses %d, mesh misses %d, mesh hits that the heightfield misses %d%n",
-        rays.size(), hfMisses, meshMisses, lost);
+    System.out.printf("%d rays: heightfield misses %d, mesh misses %d, mesh hits that the heightfield misses %d,"
+        + " heightfield hits that the mesh misses %d (%d of them on the surface)%n", rays.size(), hfMisses, meshMisses,
+        lost, extra + extraOnSurface, extraOnSurface);
     assertTrue(meshMisses < rays.size() / 2, "most rays hit the mesh: " + meshMisses + " misses");
-    return new int[] { hfMisses, meshMisses, lost };
+    return new int[] { hfMisses, meshMisses, lost, extra };
   }
 
   /** Local rays in the vertical planes of the grid lines (x = column, z = row, x - z = k), going down across. */
@@ -473,9 +487,10 @@ class HeightfieldColliderTest {
       final var rays = toWorld(he, gridLineRays(f.columns(), f.rows(), f.spacing(), 10L + k));
       // the example ray of the QA report
       rays.add(new float[] { 3.3660254f, 11.8f, 0.63397455f, 0.48087183f, -0.27395123f, 0.83289444f });
-      final int[] n = countMisses(hf, mesh, rays, 400f);
+      final int[] n = countMisses(hf, mesh, f, rays, 400f);
       assertEquals(0, n[2], "case " + k + ": rays the mesh hits and the heightfield misses (heightfield misses "
           + n[0] + ", mesh " + n[1] + " of " + rays.size() + ")");
+      assertEquals(0, n[3], "case " + k + ": rays the heightfield hits off the surface and the mesh misses");
     }
   }
 
@@ -497,9 +512,10 @@ class HeightfieldColliderTest {
       local.add(new float[] { p[0], 20f, p[1], 0f, -1f, 0f });
     }
     final var rays = toWorld(he, local);
-    final int[] n = countMisses(hf, mesh, rays, 100f);
+    final int[] n = countMisses(hf, mesh, f, rays, 100f);
     assertEquals(0, n[2], "rays the mesh hits and the heightfield misses (heightfield misses " + n[0] + ", mesh "
         + n[1] + " of " + rays.size() + ")");
+    assertEquals(0, n[3], "rays the heightfield hits off the surface and the mesh misses");
   }
 
   @Test
@@ -522,9 +538,10 @@ class HeightfieldColliderTest {
       local.add(new float[] { p[0], 60f, p[1], (float) (1e-4 * Math.cos(a)), -1f, (float) (1e-4 * Math.sin(a)) });
     }
     final var rays = toWorld(he, local);
-    final int[] n = countMisses(hf, mesh, rays, 200f);
+    final int[] n = countMisses(hf, mesh, f, rays, 200f);
     assertEquals(0, n[2], "rays the mesh hits and the heightfield misses (heightfield misses " + n[0] + ", mesh "
         + n[1] + " of " + rays.size() + ")");
+    assertEquals(0, n[3], "rays the heightfield hits off the surface and the mesh misses");
   }
 
   @Test
