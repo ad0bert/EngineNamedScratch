@@ -121,6 +121,33 @@ class NavShortWallTest {
     }
   }
 
+  @Test
+  void aRowNextToAShortWallIsPassedAsFastAsOnV0140() {
+    // QA on PR #77, finding 1: once a newly planned detour stopped counting as progress, the watchdog sent the walker
+    // back into the row once, about 1.5 s into its long detour round the wall (10.4 s, 2 watchdog re-plans, against
+    // 7.2 s and none on v0.14.0). The first detour since the path was planned counts as progress again (#78)
+    for (final boolean controllers : new boolean[] { false, true }) {
+      // v0.14.0 took 7.18 s without a controller and 7.27 s with one, for every row length here
+      final float most = 1.15f * (controllers ? 7.27f : 7.18f);
+      for (final int count : new int[] { 16, 18, 22, 26, 34 }) {
+        final var w = new World(controllers, 40f).wall(0f, -10f, 0f, 0f).bake();
+        final var walker = w.agent(0.75f, -0.25f);
+        row(w, count, -1.25f);
+        w.scene.flush();
+        w.step();
+        walker.setDestination(new Vector3f(0.75f, 0f, -6.25f));
+        int s = 0;
+        for (; s < 30 * 60 && !walker.hasArrived(); s++) {
+          w.step();
+        }
+        final String name = "controller " + controllers + ", row of " + count;
+        assertTrue(walker.hasArrived() && s * DT <= most, name + ": arrives within " + most + " s (" + s * DT + " s, "
+            + walker.detours + " detours, " + walker.watchdogs + " watchdog re-plans)");
+        assertTrue(walker.watchdogs <= 1, name + ": the watchdog planned again " + walker.watchdogs + " times");
+      }
+    }
+  }
+
   // ---- criterion 2: a path that first leads away from the destination ------------------------------------------
 
   @Test
@@ -202,5 +229,45 @@ class NavShortWallTest {
     assertTrue(planner.plan(from, new Vector3f(0.03f, 0f, 0.03f), out), "it is there");
     assertTrue(out.isEmpty(), "no turning points: " + out);
     assertTrue(planner.plan(from, new Vector3f(0.02f, 0f, 2f), out), "a way to a point further away");
+  }
+
+  @Test
+  void anAgentSqueezedIntoAWallsMarginDoesNotPlanAgainAtEveryCell() {
+    // QA round 1 on PR #83, point 2: an agent pushed into a wall's margin stands on a cell that is not walkable, and no
+    // straight line from there is walkable, so the corner re-plan (#78) planned again at every cell it entered along
+    // the wall (about 3.5 plans a second). Here a walker starts in the margin of a 20 m wall and walks along it, past a
+    // row of 21 standing agents that leaves it a 0.7 m wide corridor next to the wall: it walks the margin, plans at
+    // most once a second and gets through (planning at every cell, it planned 5-6 times, 2 a second, and with the row
+    // at z = -0.15 or -0.1 it got stuck in the corridor)
+    for (final float rowZ : new float[] { -0.15f, -0.1f, -0.05f, 0f, 0.05f }) {
+      final var w = new World(false, 15f).wall(-10f, -1.25f, 10f, -1.25f).bake();
+      for (int i = 0; i <= 20; i++) {
+        w.agent(-6f + 0.6f * i, rowZ);
+      }
+      final var walker = w.agent(-8f, -0.7f);
+      w.scene.flush();
+      w.step();
+      walker.setDestination(new Vector3f(9f, 0f, -0.25f));
+      final List<Integer> plans = new ArrayList<>();
+      final var feet = new Vector3f();
+      int worst = 0;
+      int off = 0;
+      for (int s = 0; s < 15 * 60 && !walker.hasArrived(); s++) {
+        w.step();
+        plans.add(walker.plans);
+        if (s >= 60) {
+          worst = Math.max(worst, walker.plans - plans.get(s - 60));
+        }
+        final var p = walker.entity().transform().position();
+        if (!w.grid.isWalkable(feet.set(p.x, 0f, p.z))) {
+          off++;
+        }
+      }
+      final String name = "row at z " + rowZ;
+      assertTrue(off >= 60, name + ": the walker walks in the wall's margin for a second or more (" + off + " steps)");
+      assertTrue(walker.hasArrived(), name + ": it gets through within 15 s (at " + walker.entity().transform().position()
+          + ", " + walker.plans + " plans)");
+      assertTrue(worst <= 1, name + ": " + worst + " plans within one second (" + walker.plans + " in all)");
+    }
   }
 }

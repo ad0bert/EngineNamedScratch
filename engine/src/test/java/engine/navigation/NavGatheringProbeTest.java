@@ -18,10 +18,11 @@ import engine.physics.CharacterController;
 import engine.physics.PhysicsSystem;
 
 /**
- * A probe, not a check (#72, criterion 5): groups of 4 to 20 agents gather round one goal next to a randomly placed and
- * sized wall on a flat floor, 150 seeds of 40 s each, with and without a {@link CharacterController}; prints the seeds
- * whose group has not all arrived. It uses only the public API, so it also runs against older versions of
- * {@code engine.navigation}. Run it by hand:
+ * A probe, not a check (#72 criterion 5, #78 criterion 5): groups of 4 to 20 agents gather round one goal next to a
+ * randomly placed and sized wall on a flat floor, 150 seeds of 40 s each, with and without a
+ * {@link CharacterController}; prints the seeds whose group has not all arrived and those with an agent more than
+ * 4.5 m from the goal at the end (a queue down the path). It uses only the public API, so it also runs against older
+ * versions of {@code engine.navigation}. Run it by hand:
  *
  * <pre>
  * mvn -q -pl engine test -Dtest=NavGatheringProbeTest \
@@ -36,12 +37,16 @@ class NavGatheringProbeTest {
   private static final int SEEDS = 150;
   private static final int STEPS = 40 * 60;
 
+  /** One seed's group after 40 s: how many have not arrived, and the largest distance of an agent from the goal. */
+  record Gathering(int out, float farthest) {
+  }
+
   /**
    * Seed {@code seed}: a 40 x 40 floor with one wall 2 m high, 0.5 m thick and 2 to 14 m long along x or z somewhere
    * near the middle; the goal is a walkable point within 1.5 m of a wall end; 4 to 20 agents start 5 to 9 m from it.
-   * Returns the number of agents that have not arrived after 40 s.
+   * Runs until all have arrived or 40 s have passed.
    */
-  private static int gather(boolean controllers, long seed) {
+  static Gathering gather(boolean controllers, long seed) {
     // scrambled: the first numbers of new Random(seed) are much the same for seeds next to each other
     final var rnd = new Random(seed * 0x9E3779B97F4A7C15L + 0x632BE59BD9B4E019L);
     final var physics = new PhysicsSystem(new MessageService());
@@ -100,7 +105,12 @@ class NavGatheringProbeTest {
         physics.update(scene, DT);
       }
     }
-    return (int) group.stream().filter(a -> !a.hasArrived()).count();
+    float farthest = 0f;
+    for (final var a : group) {
+      final var q = a.entity().transform().position();
+      farthest = Math.max(farthest, (float) Math.hypot(q.x - goal.x, q.z - goal.z));
+    }
+    return new Gathering((int) group.stream().filter(a -> !a.hasArrived()).count(), farthest);
   }
 
   /** True if an agent of {@code group} stands within 0.7 m of {@code p} (two radii and a little). */
@@ -118,14 +128,20 @@ class NavGatheringProbeTest {
   void groupsGatheringNextToARandomWall() {
     for (final boolean controllers : new boolean[] { false, true }) {
       final List<String> failed = new ArrayList<>();
+      final List<String> far = new ArrayList<>();
       for (long seed = 1; seed <= SEEDS; seed++) {
-        final int out = gather(controllers, seed);
-        if (out > 0) {
-          failed.add(seed + " (" + out + " out)");
+        final var g = gather(controllers, seed);
+        if (g.out() > 0) {
+          failed.add(seed + " (" + g.out() + " out)");
+        }
+        if (g.farthest() > 4.5f) {
+          far.add(seed + String.format(" (%.2f m)", g.farthest()));
         }
       }
       System.out.println("gathering probe, controller " + controllers + ": " + failed.size() + " of " + SEEDS
           + " groups not all arrived in 40 s: " + failed);
+      System.out.println("gathering probe, controller " + controllers + ": " + far.size() + " of " + SEEDS
+          + " groups with an agent more than 4.5 m from the goal: " + far);
     }
   }
 }
