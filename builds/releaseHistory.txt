@@ -1,3 +1,20 @@
+Version 0.15.0
+Heightfield colliders for terrain. Contains:
+- Physics: HeightfieldCollider(columns, rows, spacing, heights) collides like a MeshCollider over Terrain.chunkMesh
+  with about 1/60 of the memory; mesh colliders skip bounding-tree triangles outside a query, so resting places may
+  differ slightly from v0.14.0 (#66)
+- Terrain: Heightfield.collider() and collider(column, row, cellsX, cellsZ); breaking: Terrain.build gives chunks
+  HeightfieldColliders instead of MeshColliders and saved scenes no longer contain terrain colliders; breaking:
+  raycasts and overlaps find a large collider moved more than 1 m by code only after the next step or
+  PhysicsSystem.syncQueries; the demo's navigation bake is about 3-4x faster (#79)
+- Terrain: breaking: Terrain.build with a splat draws with its own copy of the material, so two splat terrains from
+  one material each keep their own splat map (#68)
+- Navigation: gathering agents next to a wall end join their group (#72); groups gather round the spot instead of
+  queueing, and agents walk round rows beside short walls again (#78); capsule agents walk down stairs from a
+  platform, and avoiding agents may step down up to two step heights at the side of a stair step (#67)
+- Physics: character controllers slide smoothly along turned walls and boxes; GJK no longer stops at a worse
+  simplex (#69)
+
 Version 0.14.0
 Built-in terrain splat shader. Contains:
 - Terrain: Terrain.Settings.splat (Terrain.Splat().layer(texture, rule)) draws up to four textures blended by height
