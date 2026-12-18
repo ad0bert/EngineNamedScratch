@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
 
 import org.joml.Vector3f;
 import org.junit.jupiter.api.Test;
@@ -63,11 +64,18 @@ class CharacterControllerCrowdTest {
    * floor, and none moved more than speed * dt + 0.05 m sideways.
    */
   private void simulateOnTheFloor(double seconds) {
+    simulateOnTheFloor(seconds, () -> {
+    });
+  }
+
+  /** {@link #simulateOnTheFloor(double)}, running {@code beforeStep} (steering) before every step. */
+  private void simulateOnTheFloor(double seconds, Runnable beforeStep) {
     this.scene.flush();
     final List<Vector3f> before = new ArrayList<>();
     for (int i = 0; i < (int) Math.round(seconds / DT); i++) {
       before.clear();
       this.characters.forEach(c -> before.add(new Vector3f(pos(c))));
+      beforeStep.run();
       this.physics.update(this.scene, DT);
       this.steps++;
       for (int k = 0; k < this.characters.size(); k++) {
@@ -154,6 +162,41 @@ class CharacterControllerCrowdTest {
       assertTrue(pos(c).x > 0.1f, c.entity() + " stays east of the wall");
     }
     assertTrue(pos(pressed).x < 0.1f + 0.3f + 2f * pressed.skinWidth, "pressed against the wall");
+  }
+
+  @Test
+  void eightCapsulesCrowdingToOnePointOnAnOpenFloorStayOnTheFloor() {
+    // no walls: every crease is between two capsules; this crowd lifted capsules within 20 steps before #59
+    final var target = new Vector3f(0.5f, 0f, -0.25f);
+    final var to = new Vector3f();
+    for (int seed = 0; seed < 20; seed++) {
+      this.scene.clear();
+      this.characters.clear();
+      this.steps = 0;
+      floor();
+      final var random = new Random(seed);
+      for (int i = 0; i < 8; i++) {
+        final double angle = 2.0 * Math.PI * (i + 0.8 * random.nextDouble()) / 8.0;
+        final double distance = 2.0 + 3.0 * random.nextDouble();
+        character(target.x + (float) (distance * Math.cos(angle)), target.z + (float) (distance * Math.sin(angle)), 0f,
+            0f);
+      }
+      simulateOnTheFloor(5, () -> {
+        for (final var c : this.characters) {
+          final var p = pos(c);
+          to.set(target.x - p.x, 0f, target.z - p.z);
+          if (to.length() < 0.05f) {
+            c.walk(0f, 0f);
+          } else {
+            to.normalize(SPEED);
+            c.walk(to.x, to.z);
+          }
+        }
+      });
+      for (final var c : this.characters) {
+        assertEquals(0f, pos(c).y - FEET, 3 * c.skinWidth, "seed " + seed + ": " + c.entity() + " on the floor");
+      }
+    }
   }
 
   @Test
