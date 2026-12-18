@@ -120,14 +120,14 @@ public final class Narrowphase {
   }
 
   /**
-   * Like {@link #test(Collider, Collider, Contact, float)}; when one collider is a {@link MeshCollider},
-   * {@code triangle} says which of its triangles to test (pairs with meshes are split per triangle).
+   * Like {@link #test(Collider, Collider, Contact, float)}; when one collider is a {@link TriangleSurface},
+   * {@code triangle} says which of its triangles to test (pairs with surfaces are split per triangle).
    */
   static boolean test(Collider a, Collider b, int triangle, Contact out, float margin) {
-    if (b instanceof MeshCollider mb) {
+    if (b instanceof TriangleSurface mb) {
       return meshTest(a, mb, triangle, out, margin);
     }
-    if (a instanceof MeshCollider ma) {
+    if (a instanceof TriangleSurface ma) {
       if (!meshTest(b, ma, triangle, out, margin)) {
         return false;
       }
@@ -189,7 +189,7 @@ public final class Narrowphase {
   }
 
   /** {@code other} against one triangle of a mesh; normal from {@code other} towards the triangle. */
-  private static boolean meshTest(Collider other, MeshCollider mesh, int triangle, Contact out, float margin) {
+  private static boolean meshTest(Collider other, TriangleSurface mesh, int triangle, Contact out, float margin) {
     if (triangle < 0) {
       return false;
     }
@@ -229,7 +229,7 @@ public final class Narrowphase {
     if (c instanceof ConvexHullCollider hull) {
       return hull.world().ray(origin, dir, maxDistance, 0f);
     }
-    if (c instanceof MeshCollider m) {
+    if (c instanceof TriangleSurface m) {
       m.refresh();
       final float[] hit = m.ray(origin, dir, maxDistance);
       if (hit == null) {
@@ -278,7 +278,7 @@ public final class Narrowphase {
       r = CylinderCollider.ray(grown, origin, dir, maxDistance);
     } else if (c instanceof ConvexHullCollider hull) {
       r = hull.world().ray(origin, dir, maxDistance, inflate); // faces pushed out: conservative at the edges
-    } else if (c instanceof MeshCollider m) {
+    } else if (c instanceof TriangleSurface m) {
       // the centre's ray hits the surface; the sphere touches it earlier, by the radius over the approach angle
       m.refresh();
       final float[] hit = m.ray(origin, dir, maxDistance + 4f * inflate);
@@ -386,7 +386,7 @@ public final class Narrowphase {
     if (c instanceof ConvexHullCollider hull) {
       return ConvexTests.overlapsBall(hull.world(), s.c(), s.r);
     }
-    if (c instanceof MeshCollider m) {
+    if (c instanceof TriangleSurface m) {
       m.refresh();
       final var tris = new engine.spatial.SpatialGrid.IntList();
       final var p = s.c();

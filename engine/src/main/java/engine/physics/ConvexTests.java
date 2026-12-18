@@ -356,7 +356,7 @@ final class ConvexTests {
    * it and pushes those that poke through out of its front; near-ties go to the triangle's normal, so edges inside
    * a flat mesh do not make things bump.
    */
-  static boolean triangle(Shape a, MeshCollider m, int t, Contact out, float margin) {
+  static boolean triangle(Shape a, TriangleSurface m, int t, Contact out, float margin) {
     final var sc = SCRATCH.get();
     final var tri = sc.triangle;
     m.vertex(t, 0, tri.v0);
@@ -369,12 +369,12 @@ final class ConvexTests {
     final float low = sc.t0.dot(tri.n) - plane;
     fullSupport(a, tri.n, sc.t0);
     final float high = sc.t0.dot(tri.n) - plane;
-    if (!m.twoSided && high < 0f) {
+    if (!m.isTwoSided() && high < 0f) {
       return false; // entirely behind
     }
     a.center(sc.t0);
     final boolean behind = sc.t0.dot(tri.n) < plane;
-    if (!m.twoSided && behind) {
+    if (!m.isTwoSided() && behind) {
       if (!collide(a, tri, out, margin)) {
         return false; // behind the plane, but beside the triangle
       }

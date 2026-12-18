@@ -43,7 +43,7 @@ final class ShapeCast {
   /** Tests one collider (its shape is refreshed first) and keeps it if it is hit before the best so far. */
   void test(Collider c, Vector3f dir) {
     c.refresh();
-    if (c instanceof MeshCollider m) {
+    if (c instanceof TriangleSurface m) {
       testMesh(m, dir);
       return;
     }
@@ -70,7 +70,7 @@ final class ShapeCast {
     c.refresh();
     this.moving.a.set(this.a0);
     this.moving.b.set(this.b0);
-    if (!(c instanceof MeshCollider m)) {
+    if (!(c instanceof TriangleSurface m)) {
       final var shape = ConvexTests.shapeOf(c, true);
       if (shape == null) {
         return -Float.MAX_VALUE;
@@ -105,7 +105,7 @@ final class ShapeCast {
         this.n.set(tri.n).negate();
         final float low = Math.min(tri.n.dot(this.a0), tri.n.dot(this.b0)) - tri.n.dot(tri.v0);
         gap = low - r;
-      } else if (!m.twoSided && this.n.dot(tri.n) > 1e-4f) {
+      } else if (!m.isTwoSided() && this.n.dot(tri.n) > 1e-4f) {
         continue; // behind a one-sided triangle
       }
       if (-gap > deepest) {
@@ -116,7 +116,7 @@ final class ShapeCast {
     return deepest;
   }
 
-  private void testMesh(MeshCollider m, Vector3f dir) {
+  private void testMesh(TriangleSurface m, Vector3f dir) {
     // the box swept by the shape, against the mesh's bounding volume hierarchy
     final float r = this.moving.r + TOLERANCE;
     final float ex = dir.x * this.best;
@@ -134,7 +134,7 @@ final class ShapeCast {
     for (int k = 0; k < this.triangles.size(); k++) {
       final int t = this.triangles.get(k);
       m.normal(t, tri.n);
-      if (!m.twoSided && tri.n.dot(dir) > 0f) {
+      if (!m.isTwoSided() && tri.n.dot(dir) > 0f) {
         continue; // a one-sided triangle is only solid from the front
       }
       m.vertex(t, 0, tri.v0);

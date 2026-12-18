@@ -13,8 +13,9 @@ import engine.physics.Narrowphase.Sphere;
  * margin), manifold points lie halfway between the surfaces, and nothing is allocated.
  *
  * <p>
- * Triangles belong to a {@link MeshCollider} and are always shape B. A one-sided triangle only pushes things out of
- * its front (the side its counter-clockwise winding faces) and ignores shapes entirely behind it.
+ * Triangles belong to a {@link TriangleSurface} (mesh or heightfield) and are always shape B. A one-sided triangle only
+ * pushes things out of its front (the side its counter-clockwise winding faces) and ignores shapes entirely behind
+ * it.
  */
 final class ShapeTests {
   private ShapeTests() {
@@ -318,7 +319,7 @@ final class ShapeTests {
 
   // ---- triangles ---------------------------------------------------------------------------------------------
 
-  private static void loadTriangle(MeshCollider m, int t, Scratch sc) {
+  private static void loadTriangle(TriangleSurface m, int t, Scratch sc) {
     m.vertex(t, 0, sc.v0);
     m.vertex(t, 1, sc.v1);
     m.vertex(t, 2, sc.v2);
@@ -326,9 +327,9 @@ final class ShapeTests {
   }
 
   /** A ball (centre, radius) against triangle t of a mesh; normal from the ball towards the triangle. */
-  private static boolean ballTriangle(Vector3f c, float r, MeshCollider m, Contact out, float margin, Scratch sc) {
+  private static boolean ballTriangle(Vector3f c, float r, TriangleSurface m, Contact out, float margin, Scratch sc) {
     final float planeDist = sc.n.dot(sc.p.set(c).sub(sc.v0));
-    final boolean behind = !m.twoSided && planeDist < 0f;
+    final boolean behind = !m.isTwoSided() && planeDist < 0f;
     if (behind && planeDist < -r) {
       return false; // entirely behind a one-sided triangle
     }
@@ -350,14 +351,14 @@ final class ShapeTests {
     return ballToPoint(c, r, sc.q, fallback, out, margin);
   }
 
-  static boolean sphereTriangle(Sphere s, MeshCollider m, int t, Contact out, float margin) {
+  static boolean sphereTriangle(Sphere s, TriangleSurface m, int t, Contact out, float margin) {
     final var sc = SCRATCH.get();
     loadTriangle(m, t, sc);
     return ballTriangle(s.c(), s.r, m, out, margin, sc);
   }
 
   /** Normal from the capsule towards the triangle. */
-  static boolean capsuleTriangle(Capsule c, MeshCollider m, int t, Contact out, float margin) {
+  static boolean capsuleTriangle(Capsule c, TriangleSurface m, int t, Contact out, float margin) {
     final var sc = SCRATCH.get();
     loadTriangle(m, t, sc);
     // the point of the axis closest to the triangle: an end, or a point closest to an edge, or where it pierces
@@ -420,7 +421,7 @@ final class ShapeTests {
    * cross products), then clipping like box-box: the box face against the triangle, or the triangle against a box
    * face, or a single point for an edge contact. Normal from the box towards the triangle.
    */
-  static boolean boxTriangle(Box b, MeshCollider m, int t, Contact out, float margin) {
+  static boolean boxTriangle(Box b, TriangleSurface m, int t, Contact out, float margin) {
     final var sc = SCRATCH.get();
     loadTriangle(m, t, sc);
     final var c = b.c();
@@ -429,7 +430,7 @@ final class ShapeTests {
     final float rn = Narrowphase.radius(b, n);
     final float dn = n.dot(sc.p.set(sc.v0).sub(c)); // > 0: the plane is on the +n side of the box centre
     float best;
-    if (!m.twoSided) {
+    if (!m.isTwoSided()) {
       if (dn > rn) {
         return false; // the box is entirely behind a one-sided triangle
       }
@@ -679,10 +680,10 @@ final class ShapeTests {
   /**
    * Möller-Trumbore ray-triangle test; returns the distance or -1. One-sided triangles are only hit from the front.
    */
-  static float rayTriangle(MeshCollider m, int t, Vector3f o, Vector3f d, float maxDistance) {
+  static float rayTriangle(TriangleSurface m, int t, Vector3f o, Vector3f d, float maxDistance) {
     final var sc = SCRATCH.get();
     loadTriangle(m, t, sc);
-    if (!m.twoSided && sc.n.dot(d) > 0f) {
+    if (!m.isTwoSided() && sc.n.dot(d) > 0f) {
       return -1f;
     }
     final var e1 = sc.c1.set(sc.v1).sub(sc.v0);
