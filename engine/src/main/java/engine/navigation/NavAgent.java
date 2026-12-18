@@ -47,20 +47,22 @@ import engine.physics.CharacterController;
  * <p>
  * Agents sent to the same spot gather round it: one that comes within {@link #stopDistance} of the edge of an agent
  * that has already arrived there (and stands nearer the spot) has arrived too, so a group meeting at a point stops
- * instead of circling the first one forever. Without {@link #avoidOthers} it only arrives at the spot itself. The
- * group keeps counting as gathered when the agent on the spot leaves: a newcomer then stops next to the group, not on
- * the free spot.
+ * instead of circling the first one forever, also while its path still has a waypoint to go (one the group stands on)
+ * if it can walk straight to the path's end from where it stands. Without {@link #avoidOthers} it only arrives at the
+ * spot itself. The group keeps counting as gathered when the agent on the spot leaves: a newcomer then stops next to
+ * the group, not on the free spot.
  *
  * <p>
  * An agent leaving such a group (it arrived there and was given a new destination) can be shut in by the others. Once
- * it has got neither closer to its destination nor along its way (by a quarter of what it walks in {@link #stuckTime})
- * for {@link #stuckTime} seconds (and every half of that while this lasts) it plans again, with a detour that does
- * not squeeze, and asks the agents of that group that it touches (or is within 0.15 m of) on its way out to make room.
- * One that has arrived there, has no destination and avoids others steps aside: as little as clears the leaver's way
- * (at most the leaver's diameter + 0.1 m), at most at its {@link #speed}, never closer to another agent than the two
- * radii nor off the walkable cells. If it has no room it can ask the agents of the group behind it in turn (one more
- * level). It stays arrived ({@link #hasArrived()} stays true, {@link #hasDestination()} false), plans no path and stays
- * where it stepped to. A group never moves for newcomers or agents passing by, and an agent without
+ * it has got neither closer to its destination nor along its way (by a quarter of what it walks in {@link #stuckTime},
+ * counted from the shortest way since its path was planned: a new detour that makes the way longer starts nothing
+ * again) for {@link #stuckTime} seconds (and every half of that while this lasts) it plans again, with a detour that
+ * does not squeeze, and asks the agents of that group that it touches (or is within 0.15 m of) on its way out to make
+ * room. One that has arrived there, has no destination and avoids others steps aside: as little as clears the leaver's
+ * way (at most the leaver's diameter + 0.1 m), at most at its {@link #speed}, never closer to another agent than the
+ * two radii nor off the walkable cells. If it has no room it can ask the agents of the group behind it in turn (one
+ * more level). It stays arrived ({@link #hasArrived()} stays true, {@link #hasDestination()} false), plans no path and
+ * stays where it stepped to. A group never moves for newcomers or agents passing by, and an agent without
  * {@link #avoidOthers} never makes room.
  *
  * <p>
@@ -115,9 +117,12 @@ public class NavAgent extends Component {
   /** The next detour must fit without {@link #SQUEEZE} and may ask for room whatever it finds (set by the watchdog). */
   private boolean strict;
   private float closest = Float.MAX_VALUE;
-  /** The shortest way left (see {@link #wayLeft}) since the way was planned. */
+  /**
+   * The shortest way left (see {@link #wayLeft}) since the path was last planned. A detour planned since does not
+   * start it again: walking part of a new detour that only makes the way longer is no progress (#72).
+   */
   private float wayClosest = Float.MAX_VALUE;
-  /** A path or detour was planned: {@link #wayClosest} starts again from the new way's length. */
+  /** The path was planned: {@link #wayClosest} starts again from the new way's length (with its detour, if any). */
   private boolean replanned;
   /** Seconds before it may search the detour's wider windows again, after they found no way round. */
   private float noWideFor;
@@ -300,7 +305,8 @@ public class NavAgent extends Component {
     // agent also stops within stopDistance of the destination, else an agent standing next to that centre could keep
     // it from getting within stopDistance of it for ever, though it stands on its destination (QA on PR #65)
     if (this.next == this.path.size() - 1 && (distance <= this.stopDistance
-        || this.avoidOthers && (atDestination(target) || nextToArrived(target, distance)))) {
+        || this.avoidOthers && (atDestination(target) || nextToArrived(target, distance)))
+        || this.avoidOthers && this.next < this.path.size() - 1 && joinsGroup()) {
       this.hasDestination = false;
       this.arrived = true;
       this.leaving = false;
@@ -314,8 +320,12 @@ public class NavAgent extends Component {
     // and, when leaving a group, ask its members in the way to make room. Moving on the spot does not count as
     // progress.
     // closer to the destination than ever since it was set, or a good bit further along the way it follows (the
-    // detour, then the path) than since it was planned? Planning a new way, longer or not, is no progress; walking
-    // along one that first leads away from the destination (round a wall, out of a dead end) is
+    // detour, then the path) than ever since the path was planned? Planning a new way, longer or not, is no progress;
+    // walking along a path that first leads away from the destination (round a wall, out of a dead end) is. A detour
+    // planned on its own (not with the path) counts from the best way before it: else planning detour after detour
+    // round a group and walking a bit of each counted as progress for ever and the watchdog never planned a straight
+    // way to the group (#72). A long detour that is walked (round a row) gets the watchdog's re-plan of the path
+    // and a detour once, and then counts from there.
     final float left = (float) Math.hypot(this.destination.x - this.feet.x, this.destination.z - this.feet.z);
     final float way = wayLeft();
     if (this.replanned) {
@@ -542,7 +552,6 @@ public class NavAgent extends Component {
     this.detourJoins = !this.detour.isEmpty() && planner.reached() ? Math.min(k, this.path.size() - 1) : -1;
     if (!this.detour.isEmpty()) {
       this.detours++;
-      this.replanned = true;
     }
   }
 
@@ -1116,6 +1125,17 @@ public class NavAgent extends Component {
       }
     }
     return false;
+  }
+
+  /**
+   * True if, before its last leg, it stands next to an agent that has arrived at its destination (see
+   * {@link #nextToArrived}) and can walk straight to the path's end from where it stands: the group has gathered over
+   * a waypoint it still heads for, which it cannot get to, so it joins the group there instead of going round it for
+   * ever (#72). Never across a wall or onto another floor, since the way to the end must be walkable.
+   */
+  private boolean joinsGroup() {
+    final var end = this.path.get(this.path.size() - 1);
+    return nextToArrived(end, flat(end)) && this.grid.walkableLine(this.feet, end);
   }
 
   /**
