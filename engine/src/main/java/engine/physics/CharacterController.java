@@ -296,7 +296,11 @@ public class CharacterController extends Component {
     if (wasGrounded && !jumping) {
       walkOnGround(physics, scene, dt);
     } else {
+      final float vyBefore = this.velocity.y;
       slide(physics, scene, this.delta.set(this.velocity).mul(dt), false, dt);
+      // in the air, sliding along a slope must not add upward speed: otherwise brushing an uphill slope while rising
+      // turns the walk into a climb that keeps the character "rising" and it never lands (#110)
+      this.velocity.y = Math.min(this.velocity.y, Math.max(vyBefore, 0f));
     }
     probeGround(physics, scene, rising);
     if (this.grounded) {
