@@ -39,7 +39,7 @@ System properties:
 |---|---|
 | `engine.debugGL=true` | throw on GL errors |
 | `engine.exitAfterFrames=N` | close after N frames (smoke tests) |
-| `engine.screenshot=file.png` | save the last frame as PNG (with `exitAfterFrames`), or frame `engine.screenshotFrame=N` |
+| `engine.screenshot=file.png` | save the last frame as PNG (with `exitAfterFrames`), or frame `engine.screenshotFrame=N`; from code, `engine.saveScreenshot(path)` saves the next rendered frame (every call its own file, whatever `exitAfterFrames` is) |
 | `engine.captureMouse=false` | start with a free pointer |
 | `engine.shadowMapSize=2048`, `engine.pointShadowMapSize=512`, `engine.maxPointShadows=4` | shadow quality |
 | `engine.occlusionCulling=false` | draw hidden static geometry too |
