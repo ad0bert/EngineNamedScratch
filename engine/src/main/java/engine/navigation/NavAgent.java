@@ -61,14 +61,17 @@ import engine.physics.CharacterController;
  * spot leaves: a newcomer then stops next to the group, not on the free spot.
  *
  * <p>
- * Agents sent to spots packed close together (nearer than the two radii, {@link #stopDistance} and half a grid cell's
- * diagonal, about 1.15 m with the default sizes, but not the same spot) stop on their own spot: on its last leg, once
- * another agent near the path's end is sent to such a spot, an avoiding agent ends its path on its destination instead
- * of the centre of the destination's cell (where it would stand up to 0.35 m off its spot, in a neighbour's way). One
- * whose spot is shut in by neighbours that arrived first at spots less than two diameters from its own (the gaps
- * between them narrower than itself) joins them where it stands once stuck for {@link #stuckTime} within two
- * diameters and {@link #stopDistance} of its spot, next to one of them that stands nearer the spot and that it can
- * walk straight to.
+ * Agents sent to spots packed close together (nearer than one and a half times the two radii, 0.9 m with the default
+ * sizes, but not the same spot) stop on their own spot: on its last leg, once another agent near the path's end is sent
+ * to such a spot, an avoiding agent ends its path on its destination instead of the centre of the destination's cell
+ * (where it would stand up to 0.35 m off its spot, in a neighbour's way). One whose spot is shut out by neighbours that
+ * arrived first at spots packed round its own joins them where it stands once stuck for {@link #stuckTime} next to one
+ * of them that it can walk straight to: if they leave it no room within {@link #stopDistance} of its spot, within its
+ * diameter and twice {@link #stopDistance} of the spot (1.0 m with the default sizes); if they stand round the spot
+ * with every gap between them narrower than itself, next to one that stands nearer the spot, within two diameters and
+ * {@link #stopDistance} of it (1.4 m: it cannot get nearer than about 1.3 m then); and so too, after twice {@link
+ * #stuckTime}, if there is a gap but others round their spots keep it from getting through. So {@link #hasArrived()}
+ * can be true up to 1.4 m from the spot; further away it goes on trying.
  *
  * <p>
  * An agent leaving such a group (it arrived there and was given a new destination) can be shut in by the others. Once
@@ -182,6 +185,11 @@ public class NavAgent extends Component {
   /** Positions of {@link #neighbours} on the XZ plane, taken once per update. */
   private float[] nearX = new float[8];
   private float[] nearZ = new float[8];
+  /** Angles round its destination and radii of the agents that arrived round it (see {@link #spotState}). */
+  private float[] ringAngle = new float[8];
+  private float[] ringRadius = new float[8];
+  private float[] ringX = new float[8];
+  private float[] ringZ = new float[8];
   private final Vector3f probe = new Vector3f();
   /** Floor height of the waypoint it heads for this update (see {@link #onFloors}); NaN when not following a path. */
   private float legFloor = Float.NaN;
@@ -269,8 +277,9 @@ public class NavAgent extends Component {
   /**
    * True once it got within {@link #stopDistance} of the destination, or (with {@link #avoidOthers}) within
    * {@link #stopDistance} of the edge of an agent that arrived at the same destination before it and stands nearer to
-   * it, or it joined the agents round its spot when stuck next to them (see the class description); true until a new
-   * destination is set.
+   * it, or (with {@link #avoidOthers}) it joined the agents that arrived at spots packed round its own and shut it out
+   * of it, up to two diameters and {@link #stopDistance} (1.4 m with the default sizes) from the spot (see the class
+   * description); true until a new destination is set.
    */
   public boolean hasArrived() {
     return this.arrived;
@@ -541,14 +550,15 @@ public class NavAgent extends Component {
   }
 
   /**
-   * How far apart (in metres) the spots of this agent and of one of radius {@code other} are packed: nearer than the
-   * two radii, {@link #stopDistance} and half a cell's diagonal (about 1.15 m with the default sizes). An agent stopped
-   * on the centre of its spot's cell may then stand in the way of the other getting within {@link #stopDistance} of
-   * its spot.
+   * How far apart (in metres) the spots of this agent and of one of radius {@code other} are packed: nearer than one
+   * and a half times the two radii (0.9 m with the default sizes, such as a squad's spots 0.8 m apart). An agent
+   * stopped on the centre of its spot's cell may then stand in the way of the other getting within
+   * {@link #stopDistance} of its spot, and one whose neighbours arrived first may be shut out of its spot. Spots
+   * further apart (QA's 1.2 m layouts on PR #117) keep the rules from before #84: ending on the spot packed them
+   * tighter than the cell centres did, and more agents were left outside the block.
    */
   private float packedReach(float other) {
-    return this.radius + other + Math.max(this.stopDistance, 0f)
-        + this.grid.settings().cellSize * (float) (Math.sqrt(2.0) * 0.5);
+    return 1.5f * (this.radius + other);
   }
 
   /**
@@ -609,6 +619,22 @@ public class NavAgent extends Component {
    * detour is searched on finds gaps that are just wide enough.
    */
   private static final float SQUEEZE = 0.03f;
+  /**
+   * How much wider than its diameter (in metres) a gap between two agents that arrived round its spot must be for an
+   * agent to get through it to its spot (see {@link #spotState}).
+   */
+  private static final float PASS = 0.1f;
+  /**
+   * Times {@link #stuckTime} an agent stuck next to the agents round its spot waits before it joins them though they
+   * leave a way in (see {@link #shutOutOfSpot}).
+   */
+  private static final float SHUT_OUT_WAIT = 2f;
+  /** {@link #spotState}: it can get within {@link #stopDistance} of its spot. */
+  private static final int SPOT_OPEN = 0;
+  /** {@link #spotState}: the agents that arrived round its spot leave it no room within {@link #stopDistance} of it. */
+  private static final int SPOT_TAKEN = 1;
+  /** {@link #spotState}: there is room on its spot, but no gap between the agents round it to get there through. */
+  private static final int SPOT_SHUT_IN = 2;
   /**
    * Part of the way it can walk in {@link #stuckTime} that it must get further along its way (not closer to the
    * destination) for the watchdog to count it as progress: much more than shuffling on the spot.
@@ -1380,30 +1406,43 @@ public class NavAgent extends Component {
   }
 
   /**
-   * True if its spot is shut in by agents that arrived at spots packed round it (#84): it stands within two diameters
-   * (its and theirs) and {@link #stopDistance} of {@code goal} (the path's end), and within {@link #stopDistance} of
-   * the edge of an agent that has arrived at a spot less than two diameters from its own, stands nearer {@code goal}
-   * than itself, on its floor, and that it can walk straight to. Spots 0.8 m apart leave gaps of 0.2 m between capsules
-   * of 0.3 m radius: one whose neighbours all arrived first could never get in and planned again for ever.
+   * True if it is shut out of its spot by agents that arrived at spots packed round it (#84). It stands within
+   * {@link #stopDistance} of the edge of an agent that has arrived at a spot packed next to its own (see
+   * {@link #packedReach}), on its floor, that it can walk straight to, and (see {@link #spotState}):
+   * <ul>
+   * <li>the agents that arrived round its destination leave it no room there, and it stands within
+   * {@link #takenReach} of it; or</li>
+   * <li>they leave no gap it fits through, that agent stands nearer {@code goal} (the path's end) than itself, and it
+   * stands within {@link #shutInReach} of its destination; or</li>
+   * <li>as the last, but there is a way in and it has been stuck for {@link #SHUT_OUT_WAIT} times {@link #stuckTime}:
+   * agents round their spots that block each other's way in.</li>
+   * </ul>
+   * Spots 0.8 m apart leave gaps of 0.2 m between capsules of 0.3 m radius: one whose neighbours all arrived first
+   * could never get in and planned again for ever.
    */
   private boolean shutOutOfSpot(Vector3f goal) {
     final float distance = flat(goal);
+    final float left = (float) Math.hypot(this.destination.x - this.feet.x, this.destination.z - this.feet.z);
+    if (left > shutInReach()) {
+      return false;
+    }
     this.neighbours.clear();
     final float reach = this.radius + this.stopDistance
         + Math.max(this.grid.settings().agentRadius * 2f, this.grid.agents.maxRadius());
     this.grid.agents.near(this, this.feet.x, this.feet.z, reach, this.neighbours);
     final float floor = this.grid.settings().agentHeight;
+    boolean nextTo = false;
+    boolean nearer = false;
     for (int i = 0; i < this.neighbours.size(); i++) {
       final var a = this.neighbours.get(i);
       if (!a.arrived || a.hasDestination || !a.isEnabled()) {
         continue;
       }
       final float together = this.radius + a.radius;
-      final float packed = 2f * together;
+      final float packed = packedReach(a.radius);
       final float sx = a.destination.x - this.destination.x;
       final float sz = a.destination.z - this.destination.z;
-      if (distance > packed + this.stopDistance || sx * sx + sz * sz >= packed * packed
-          || Math.abs(a.destination.y - this.destination.y) >= floor) {
+      if (sx * sx + sz * sz >= packed * packed || Math.abs(a.destination.y - this.destination.y) >= floor) {
         continue;
       }
       a.flatPosition(this.other);
@@ -1415,12 +1454,142 @@ public class NavAgent extends Component {
       final float oz = this.other.z - this.feet.z;
       final float gx = this.other.x - goal.x;
       final float gz = this.other.z - goal.z;
-      if (ox * ox + oz * oz <= reachTo * reachTo && gx * gx + gz * gz < distance * distance
+      if (ox * ox + oz * oz <= reachTo * reachTo
           && this.grid.walkableLine(this.feet, this.probe.set(this.other.x, this.feet.y, this.other.z))) {
-        return true;
+        nextTo = true;
+        nearer |= gx * gx + gz * gz < distance * distance;
       }
     }
-    return false;
+    if (!nextTo) {
+      return false;
+    }
+    final int state = spotState(goal.y);
+    // a way in, but still stuck there after a while: agents round their spots that block each other (one stands on
+    // another's way in, that one on the first's), none of which could arrive (QA round 1 on PR #117: corridor)
+    return state == SPOT_TAKEN && left <= takenReach() || state == SPOT_SHUT_IN && nearer
+        || nearer && this.stalled >= SHUT_OUT_WAIT * this.stuckTime;
+  }
+
+  /**
+   * How far from its spot (in metres) an agent may join the agents that took it (see {@link #shutOutOfSpot} and
+   * {@link #SPOT_TAKEN}): its diameter and twice {@link #stopDistance} (1.0 m with the default sizes).
+   */
+  private float takenReach() {
+    return this.radius * 2f + 2f * Math.max(this.stopDistance, 0f);
+  }
+
+  /**
+   * How far from its spot (in metres) an agent may join the agents that shut it in (see {@link #shutOutOfSpot} and
+   * {@link #SPOT_SHUT_IN}): two diameters (its and the largest agent's) and {@link #stopDistance} (1.4 m with the
+   * default sizes). Outside a ring of agents standing on the spots packed 0.8 m round its own it gets no nearer than
+   * about 1.3 m (between a neighbour and the one next to it) to 1.4 m (behind a neighbour).
+   */
+  private float shutInReach() {
+    return 2f * (this.radius + Math.max(this.radius, this.grid.agents.maxRadius())) + Math.max(this.stopDistance, 0f);
+  }
+
+  /**
+   * Whether agents that arrived stand round its destination (on the floor at height {@code floorY}) so that it cannot
+   * get within {@link #stopDistance} of it (#84): {@link #SPOT_TAKEN} if no point within {@link #stopDistance} of it is
+   * clear of them (their radii, its own, a character controller's skin and half of {@link #MARGIN}),
+   * {@link #SPOT_SHUT_IN} if they stand so close together round it that it cannot get there between any two of them,
+   * else {@link #SPOT_OPEN}. Only agents standing within two diameters (its and theirs) and {@link #stopDistance} of the
+   * destination count: further out it has room to go round them. Between two such agents next to each other round the
+   * destination there is a way in if they are more than half a turn apart (seen from the destination), or if the gap
+   * between their edges is wider than its diameter and {@link #PASS}; and the grid must be walkable from the
+   * destination out through that gap (else a wall closes it).
+   */
+  private int spotState(float floorY) {
+    final float sx = this.destination.x;
+    final float sz = this.destination.z;
+    if (!Float.isFinite(sx) || !Float.isFinite(sz)) {
+      return SPOT_OPEN;
+    }
+    final float maxRadius = Math.max(this.grid.agents.maxRadius(), this.radius);
+    final float stop = Math.max(this.stopDistance, 0f);
+    final float ring = 2f * (this.radius + maxRadius) + stop;
+    this.neighbours.clear();
+    this.grid.agents.near(this, sx, sz, ring, this.neighbours);
+    final float floor = this.grid.settings().agentHeight;
+    int n = 0;
+    for (int i = 0; i < this.neighbours.size(); i++) {
+      final var a = this.neighbours.get(i);
+      if (!a.arrived || a.hasDestination || !a.isEnabled()) {
+        continue;
+      }
+      a.flatPosition(this.other);
+      final float dx = this.other.x - sx;
+      final float dz = this.other.z - sz;
+      final float within = 2f * (this.radius + a.radius) + stop;
+      if (Math.abs(this.other.y - floorY) >= floor || dx * dx + dz * dz >= within * within) {
+        continue;
+      }
+      if (n == this.ringAngle.length) {
+        this.ringAngle = Arrays.copyOf(this.ringAngle, n * 2);
+        this.ringRadius = Arrays.copyOf(this.ringRadius, n * 2);
+        this.ringX = Arrays.copyOf(this.ringX, n * 2);
+        this.ringZ = Arrays.copyOf(this.ringZ, n * 2);
+      }
+      // sorted by the angle round the destination as it goes (insertion sort: a handful of agents)
+      final float angle = (float) Math.atan2(dz, dx);
+      int k = n++;
+      while (k > 0 && this.ringAngle[k - 1] > angle) {
+        this.ringAngle[k] = this.ringAngle[k - 1];
+        this.ringRadius[k] = this.ringRadius[k - 1];
+        this.ringX[k] = this.ringX[k - 1];
+        this.ringZ[k] = this.ringZ[k - 1];
+        k--;
+      }
+      this.ringAngle[k] = angle;
+      this.ringRadius[k] = a.radius;
+      this.ringX[k] = this.other.x;
+      this.ringZ[k] = this.other.z;
+    }
+    if (n == 0) {
+      return SPOT_OPEN;
+    }
+    // taken: no point within stopDistance of the destination (its centre or round it) is clear of them all
+    final float skin = skin();
+    boolean room = false;
+    for (int q = -1; q < ROOM_DIRECTIONS && !room; q++) {
+      final double towards = Math.PI * 2.0 * q / ROOM_DIRECTIONS;
+      final float px = q < 0 ? sx : sx + (float) Math.cos(towards) * stop;
+      final float pz = q < 0 ? sz : sz + (float) Math.sin(towards) * stop;
+      room = true;
+      for (int i = 0; i < n && room; i++) {
+        final float clear = this.radius + this.ringRadius[i] + skin + MARGIN * 0.5f;
+        final float dx = this.ringX[i] - px;
+        final float dz = this.ringZ[i] - pz;
+        room = dx * dx + dz * dz >= clear * clear;
+      }
+    }
+    if (!room) {
+      return SPOT_TAKEN;
+    }
+    if (n < 2) {
+      return SPOT_OPEN;
+    }
+    final float pass = this.radius * 2f + PASS;
+    for (int i = 0; i < n; i++) {
+      final int j = (i + 1) % n;
+      float gap = this.ringAngle[j] - this.ringAngle[i];
+      if (j == 0) {
+        gap += (float) (Math.PI * 2.0);
+      }
+      final float apart = (float) Math.hypot(this.ringX[j] - this.ringX[i], this.ringZ[j] - this.ringZ[i]);
+      if (gap < Math.PI && apart - this.ringRadius[i] - this.ringRadius[j] < pass) {
+        continue; // too narrow to pass between them
+      }
+      for (int q = 1; q <= 3; q++) {
+        final double towards = this.ringAngle[i] + gap * q * 0.25;
+        this.probe.set(sx + (float) Math.cos(towards) * ring, floorY, sz + (float) Math.sin(towards) * ring);
+        this.other.set(sx, floorY, sz);
+        if (this.grid.walkableLine(this.other, this.probe)) {
+          return SPOT_OPEN; // a way in from there
+        }
+      }
+    }
+    return SPOT_SHUT_IN;
   }
 
   /**

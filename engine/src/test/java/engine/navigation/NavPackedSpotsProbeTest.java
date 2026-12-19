@@ -78,8 +78,13 @@ class NavPackedSpotsProbeTest {
     }
   }
 
-  /** One run: agents not arrived after 90 s, plans made, the most plans of one agent in any 1 s / 5 s window. */
-  record Result(int out, int plans, int worst1, int worst5, String worstAgent, List<String> stuck) {
+  /**
+   * One run: agents not arrived after 90 s, plans made, the most plans of one agent in any 1 s / 5 s window, and the
+   * agents that arrived more than 1.0 m from their spots (shut out of them, see {@link NavAgent}) and the furthest
+   * such distance.
+   */
+  record Result(int out, int plans, int worst1, int worst5, String worstAgent, List<String> stuck, int far,
+      double farthest) {
   }
 
   /** A layout built in a scene, with its grid and the agents' destinations. */
@@ -218,11 +223,19 @@ class NavPackedSpotsProbeTest {
       }
       int out = 0;
       int plans = 0;
+      int far = 0;
+      double farthest = 0.0;
       final List<String> stuck = new ArrayList<>();
       for (int i = 0; i < n; i++) {
         final var a = this.agents.get(i);
         plans += a.plans;
-        if (!a.hasArrived()) {
+        if (a.hasArrived()) {
+          final var p = a.entity().transform().position();
+          final var spot = this.spots.get(i);
+          final double off = Math.hypot(p.x - spot.x, p.z - spot.z);
+          far += off > 1.0 ? 1 : 0;
+          farthest = Math.max(farthest, off);
+        } else {
           out++;
           final var p = a.entity().transform().position();
           final var spot = this.spots.get(i);
@@ -230,7 +243,7 @@ class NavPackedSpotsProbeTest {
               Math.hypot(p.x - spot.x, p.z - spot.z), a.plans));
         }
       }
-      return new Result(out, plans, worst1, worst5, worstAgent, stuck);
+      return new Result(out, plans, worst1, worst5, worstAgent, stuck, far, farthest);
     }
   }
 
@@ -251,6 +264,8 @@ class NavPackedSpotsProbeTest {
         int plans = 0;
         int worst1 = 0;
         int worst5 = 0;
+        int far = 0;
+        double farthest = 0.0;
         String worstAt = "";
         final List<String> seeds = new ArrayList<>();
         for (long seed = 1; seed <= SEEDS; seed++) {
@@ -258,6 +273,8 @@ class NavPackedSpotsProbeTest {
           out += r.out();
           plans += r.plans();
           worst1 = Math.max(worst1, r.worst1());
+          far += r.far();
+          farthest = Math.max(farthest, r.farthest());
           if (r.worst5() > worst5) {
             worst5 = r.worst5();
             worstAt = "seed " + seed + " " + r.worstAgent();
@@ -270,8 +287,9 @@ class NavPackedSpotsProbeTest {
           }
         }
         System.out.printf(
-            "%-9s controller %-5b: %3d of %4d not arrived, %6d plans, worst 1 s / 5 s %d / %d (%s), seeds %s%n",
-            layout, controllers, out, layout.agents * SEEDS, plans, worst1, worst5, worstAt, seeds);
+            "%-9s controller %-5b: %3d of %4d not arrived, %6d plans, worst 1 s / 5 s %d / %d (%s), arrived over 1 m"
+                + " from the spot %d (furthest %.2f m), seeds %s%n",
+            layout, controllers, out, layout.agents * SEEDS, plans, worst1, worst5, worstAt, far, farthest, seeds);
       }
     }
   }

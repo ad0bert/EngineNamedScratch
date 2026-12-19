@@ -720,18 +720,21 @@ and movement, lag compensation and security, and `docs/design/networking.md` for
   step next to both cells bridges the drop (as the grid's links do), so a capsule walking down stairs can step off the
   side of a step onto its path instead of standing on the step; a ledge with no step beside it, such as the open side
   of a walkway, is never stepped off.
-  Avoidance is per `NavGrid`: agents on different grids ignore each other. Agents sent to the same spot gather
-  round it: one that comes within `stopDistance` of an agent that already arrived there has arrived too, instead of
-  circling it; one stuck next to the group for `stuckTime` joins it too when the group stands on the waypoint it heads
-  for (or round it on its last leg), so a group arriving in single file round a wall end gathers round the spot
-  instead of stopping as a queue. Agents sent to spots packed close together (such as a squad's spots 0.8 m apart:
-  nearer than the two radii, `stopDistance` and half a cell's diagonal, about 1.15 m with the default sizes) stop on
-  their own spot, not on the centre of its grid cell where they would stand in a neighbour's way, and one whose spot
-  is shut in by neighbours that arrived first (gaps narrower than itself) joins them once stuck there for
-  `stuckTime`, within two diameters and `stopDistance` of its spot. An agent pushed round a corner by
-  the others plans again once it cannot walk straight to its next waypoint from a walkable cell (at most once per
-  `stuckTime` for the same waypoint, and not within a quarter of `stuckTime` of its last plan; walking back along
-  that plan is no progress, so the watchdog still asks a group for room). An agent stuck among agents that stand still plans a short detour round them on a
+  Avoidance is per `NavGrid`: agents on different grids ignore each other. Agents sent to the same spot gather round it:
+  one that comes within `stopDistance` of an agent that already arrived there has arrived too, instead of circling it;
+  one stuck next to the group for `stuckTime` joins it too when the group stands on the waypoint it heads for (or round
+  it on its last leg), so a group arriving in single file round a wall end gathers round the spot instead of stopping as
+  a queue. Agents sent to spots packed close together (such as a squad's spots 0.8 m apart: nearer than one and a half
+  times the two radii, 0.9 m with the default sizes) stop on their own spot, not on the centre of its grid cell where
+  they would stand in a neighbour's way. One whose spot is shut out by neighbours that arrived first joins them once
+  stuck for `stuckTime`: within its diameter and twice `stopDistance` of its spot (1.0 m with the default sizes) if they
+  leave it no room on the spot, within two diameters and `stopDistance` (1.4 m) if they stand all round it with every
+  gap narrower than itself (it cannot get nearer than about 1.3 m then), or after twice `stuckTime` if others round
+  their spots keep it from the gap. So `hasArrived()` can be true up to 1.4 m from the spot; check the distance too if a
+  game needs the agent on its spot. An agent pushed round a corner by the others plans again once it cannot walk
+  straight to its next waypoint from a walkable cell (at most once per `stuckTime` for the same waypoint, and not within
+  a quarter of `stuckTime` of its last plan; walking back along that plan is no progress, so the watchdog still asks a
+  group for room). An agent stuck among agents that stand still plans a short detour round them on a
   fine lattice (every straight leg is checked against each cell it crosses, so it does not cut the corner of a
   wall's margin, and it never ends behind a wall it cannot see its path through), and one leaving a group it
   gathered with that is shut in asks the agents of that group in its way to step aside (a little, staying arrived);
