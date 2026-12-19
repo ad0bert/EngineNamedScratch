@@ -143,6 +143,7 @@ public class CharacterController extends Component {
   private final Vector3f remaining = new Vector3f();
   private final Vector3f normal = new Vector3f();
   private final Vector3f lastPlane = new Vector3f();
+  private final Vector3f wall = new Vector3f();
   private final Vector3f tmp = new Vector3f();
   private final Vector3f start = new Vector3f();
   private final Vector3f shift = new Vector3f();
@@ -288,18 +289,19 @@ public class CharacterController extends Component {
     this.velocity.x = this.walkVelocity.x;
     this.velocity.z = this.walkVelocity.z;
 
+    // rising before the move (a jump, or still going up in the air): the slide can turn a fall into a velocity up a
+    // walkable slope, which must not count as rising (#110)
+    final boolean rising = this.velocity.y > 1e-3f;
     this.grounded = false;
     if (wasGrounded && !jumping) {
       walkOnGround(physics, scene, dt);
     } else {
       slide(physics, scene, this.delta.set(this.velocity).mul(dt), false, dt);
     }
-    probeGround(physics, scene);
+    probeGround(physics, scene, rising);
     if (this.grounded) {
       this.airTime = 0f;
-      if (this.velocity.y < 0f) {
-        this.velocity.y = 0f;
-      }
+      this.velocity.y = 0f; // standing: also drops what sliding onto a slope turned upwards
     } else if (this.airTime != Float.MAX_VALUE) {
       this.airTime += dt;
     }
@@ -372,9 +374,13 @@ public class CharacterController extends Component {
     }
   }
 
-  /** Looks just below the capsule for walkable ground. */
-  private void probeGround(PhysicsSystem physics, Scene scene) {
-    if (this.velocity.y > 1e-3f) {
+  /**
+   * Looks just below the capsule for walkable ground, unless it was {@code rising} before this step's move. Whether
+   * it rises is decided before the slide, not after it: landing on a slope while walking up it leaves a velocity
+   * pointing up the slope, and that is a landing, not a take-off (#110).
+   */
+  private void probeGround(PhysicsSystem physics, Scene scene, boolean rising) {
+    if (rising) {
       this.ground = null; // going up: not standing on anything
       return;
     }
@@ -430,7 +436,25 @@ public class CharacterController extends Component {
       }
       // what is left of the move, along the surface
       this.remaining.set(this.dir).mul(len - travel);
-      this.remaining.fma(-this.remaining.dot(n), n);
+      if (!steepAsWalls && !walkable(n) && n.y > 0f && this.wall.set(n.x, 0f, n.z).lengthSquared() > 1e-8f) {
+        // too steep to stand on, in the air: the horizontal part of the move and velocity stops as at a wall, only
+        // what is left slides along the slope, so walking into it does not climb it (#110)
+        this.wall.normalize();
+        final float moveIntoWall = this.remaining.dot(this.wall);
+        if (moveIntoWall < 0f) {
+          this.remaining.fma(-moveIntoWall, this.wall);
+        }
+        final float intoWall = this.velocity.dot(this.wall);
+        if (intoWall < 0f) {
+          this.velocity.fma(-intoWall, this.wall);
+        }
+        final float moveInto = this.remaining.dot(n);
+        if (moveInto < 0f) {
+          this.remaining.fma(-moveInto, n);
+        }
+      } else {
+        this.remaining.fma(-this.remaining.dot(n), n);
+      }
       final float into = this.velocity.dot(n);
       if (into < 0f) {
         this.velocity.fma(-into, n); // stop moving into it (landing, hitting the head, walls)
