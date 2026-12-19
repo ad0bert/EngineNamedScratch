@@ -17,8 +17,9 @@ import engine.physics.CharacterController;
  * It plans again when the destination changes, when it has made no progress for {@link #stuckTime} seconds, and
  * every {@link #repathInterval} seconds if that is above zero (for targets that move). With {@link #avoidOthers} it
  * also plans again when, entering another walkable cell of the grid, it can no longer walk straight to the waypoint it
- * heads for (the others pushed it round a corner): at most once per {@link #stuckTime} for the same waypoint, and such a
- * plan is no progress for the watchdog (walking back along it does not count as getting along its way).
+ * heads for (the others pushed it round a corner): at most once per {@link #stuckTime} for the same waypoint, not
+ * within a quarter of {@link #stuckTime} of its last plan, and such a plan is no progress for the watchdog (walking
+ * back along it does not count as getting along its way).
  *
  * <p>
  * With {@link #avoidOthers} (the default) it steps around the other agents of the same grid instead of walking into
@@ -58,6 +59,16 @@ import engine.physics.CharacterController;
  * arriving in single file round a wall end gathers round the spot instead of stopping as a queue down the path. Without
  * {@link #avoidOthers} it only arrives at the spot itself. The group keeps counting as gathered when the agent on the
  * spot leaves: a newcomer then stops next to the group, not on the free spot.
+ *
+ * <p>
+ * Agents sent to spots packed close together (nearer than the two radii, {@link #stopDistance} and half a grid cell's
+ * diagonal, about 1.15 m with the default sizes, but not the same spot) stop on their own spot: on its last leg, once
+ * another agent near the path's end is sent to such a spot, an avoiding agent ends its path on its destination instead
+ * of the centre of the destination's cell (where it would stand up to 0.35 m off its spot, in a neighbour's way). One
+ * whose spot is shut in by neighbours that arrived first at spots less than two diameters from its own (the gaps
+ * between them narrower than itself) joins them where it stands once stuck for {@link #stuckTime} within two
+ * diameters and {@link #stopDistance} of its spot, next to one of them that stands nearer the spot and that it can
+ * walk straight to.
  *
  * <p>
  * An agent leaving such a group (it arrived there and was given a new destination) can be shut in by the others. Once
@@ -152,6 +163,8 @@ public class NavAgent extends Component {
   private float cornerFor;
   /** The waypoint whose sight the last corner re-plan lost. */
   private final Vector3f lostSight = new Vector3f(Float.NaN);
+  /** It looked on its last leg whether to end the path on its destination (see {@link #endOnSpot}). */
+  private boolean onSpot;
   /** {@link #nextToArrived} only counts agents it can walk straight to (set while {@link #joinsGroup} asks). */
   private boolean reachableOnly;
   /** Seconds before it may search the detour's wider windows again, after they found no way round. */
@@ -256,7 +269,8 @@ public class NavAgent extends Component {
   /**
    * True once it got within {@link #stopDistance} of the destination, or (with {@link #avoidOthers}) within
    * {@link #stopDistance} of the edge of an agent that arrived at the same destination before it and stands nearer to
-   * it; true until a new destination is set.
+   * it, or it joined the agents round its spot when stuck next to them (see the class description); true until a new
+   * destination is set.
    */
   public boolean hasArrived() {
     return this.arrived;
@@ -339,6 +353,9 @@ public class NavAgent extends Component {
       this.next++;
       this.bestDistance = Float.MAX_VALUE;
     }
+    if (this.avoidOthers && !this.onSpot && this.next == this.path.size() - 1) {
+      endOnSpot(this.path.get(this.next));
+    }
     final var target = this.path.get(this.next);
     final float distance = flat(target);
     // pushed round a corner by the others (avoidance, or a capsule sliding along a wall): once the waypoint it heads
@@ -351,7 +368,9 @@ public class NavAgent extends Component {
     if (this.avoidOthers && this.detour.isEmpty()) {
       final float cs = this.grid.settings().cellSize;
       final long cell = (long) Math.floor(this.feet.x / cs) << 32 | (long) Math.floor(this.feet.z / cs) & 0xffffffffL;
-      if (cell != this.lastCell) {
+      // and not within stuckTime / 4 of the last plan (it then checks again at every update until then): pushed back
+      // through the cells by a stream of others, it planned at each cell, three times in 0.15 s (#84)
+      if (cell != this.lastCell && this.sinceRepath >= this.stuckTime * 0.25f) {
         this.lastCell = cell;
         if ((this.cornerFor <= 0f || !this.lostSight.equals(target.x, target.y, target.z))
             && this.grid.isWalkable(this.feet) && !this.grid.walkableLine(this.feet, target)) {
@@ -409,7 +428,13 @@ public class NavAgent extends Component {
       // squeezing (a gap it could not pass) and asking its old group for room if it is leaving one
       this.watchdog += this.stuckTime * 0.5f;
       this.watchdogs++;
-      this.needsPath = true;
+      if (this.sinceRepath >= this.stuckTime * 0.25f || this.path.isEmpty()) {
+        this.needsPath = true;
+      } else {
+        // it planned from about here a moment ago: keep that path, but count from it as from a new plan (#84)
+        this.replanned = true;
+        this.detoursSincePlan = 0;
+      }
       this.cornerPlan = false;
       this.needsDetour = true;
       this.strict = true;
@@ -477,6 +502,7 @@ public class NavAgent extends Component {
     this.sinceRepath = 0f;
     this.path.clear();
     this.path.addAll(this.grid.findPath(this.feet, this.destination));
+    this.onSpot = false;
     this.next = this.path.size() > 1 ? 1 : 0;
     this.bestDistance = Float.MAX_VALUE;
     this.sinceProgress = 0f;
@@ -486,6 +512,70 @@ public class NavAgent extends Component {
     }
     this.cornerPlan = false;
     this.detourJoins = -1;
+  }
+
+  /**
+   * On its last leg, with {@link #avoidOthers}, near the path's end {@code end} (within {@link #avoidanceRange} and the
+   * reach of {@link #packedSpots}): once another agent near there is sent to (or arrived at) a spot packed next to its
+   * own, it ends the path on its destination itself instead of the centre of the destination's cell, if the
+   * destination stands on that cell's floor and it can walk straight to it (#84). The grid's path ends on the cell
+   * centre, up to half a cell's diagonal (0.35 m) from the destination: an agent that stopped there stood in the way of
+   * a neighbour sent to a spot 0.8 m from its own, which then could never get within {@link #stopDistance} of its spot
+   * and planned again and again. A group sent to one spot, and agents sent to spots further apart, stop as before.
+   */
+  private void endOnSpot(Vector3f end) {
+    final float reach = packedReach(Math.max(this.radius, this.grid.agents.maxRadius()));
+    if (flat(end) > reach + this.avoidanceRange || !packedSpots(end, reach)) {
+      return; // looks again at the next update
+    }
+    this.onSpot = true;
+    final var spot = new Vector3f(this.destination.x, end.y, this.destination.z);
+    if (!Float.isFinite(spot.x) || !Float.isFinite(spot.z) || spot.x == end.x && spot.z == end.z) {
+      return;
+    }
+    final var cell = this.grid.nearestWalkable(spot, Float.NaN);
+    if (cell != null && cell.x == end.x && cell.z == end.z && Math.abs(cell.y - end.y) <= 1e-4f
+        && this.grid.walkableLine(this.feet, spot)) {
+      end.set(spot); // the destination stands on the floor of the path's last cell
+    }
+  }
+
+  /**
+   * How far apart (in metres) the spots of this agent and of one of radius {@code other} are packed: nearer than the
+   * two radii, {@link #stopDistance} and half a cell's diagonal (about 1.15 m with the default sizes). An agent stopped
+   * on the centre of its spot's cell may then stand in the way of the other getting within {@link #stopDistance} of
+   * its spot.
+   */
+  private float packedReach(float other) {
+    return this.radius + other + Math.max(this.stopDistance, 0f)
+        + this.grid.settings().cellSize * (float) (Math.sqrt(2.0) * 0.5);
+  }
+
+  /**
+   * True if an agent near {@code end} (the path's end, within {@code reach} and {@link #avoidanceRange}) is sent to,
+   * or arrived at, a spot on its floor packed next to this one's destination (see {@link #packedReach}) but not within
+   * the two radii of it (that would be the same spot, a group gathering round it).
+   */
+  private boolean packedSpots(Vector3f end, float reach) {
+    this.neighbours.clear();
+    this.grid.agents.near(this, end.x, end.z, reach + this.avoidanceRange, this.neighbours);
+    final float floor = this.grid.settings().agentHeight;
+    for (int i = 0; i < this.neighbours.size(); i++) {
+      final var a = this.neighbours.get(i);
+      if (!a.isEnabled() || !a.hasDestination && !a.arrived) {
+        continue;
+      }
+      final float together = this.radius + a.radius;
+      final float packed = packedReach(a.radius);
+      final float dx = a.destination.x - this.destination.x;
+      final float dz = a.destination.z - this.destination.z;
+      final float d2 = dx * dx + dz * dz;
+      if (d2 > together * together && d2 < packed * packed
+          && Math.abs(a.destination.y - this.destination.y) < floor) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -1266,7 +1356,7 @@ public class NavAgent extends Component {
    * agent that has arrived at its destination, stands nearer the path's end and that it can walk straight to;</li>
    * <li>on its last leg: it can walk straight to the path's end and stands within {@link #stopDistance} of the edge of
    * an agent that has arrived at its destination, also one further from the end than itself (the group stands round
-   * it).</li>
+   * it), or its spot is shut in by agents that arrived at spots packed round it (see {@link #shutOutOfSpot}).</li>
    * </ul>
    * An agent that still gets along its way, or whose waypoint is free, walks on: a group arriving in single file round
    * a wall end does not stop as a queue down the path. Never next to an agent across a wall or on another floor.
@@ -1277,7 +1367,8 @@ public class NavAgent extends Component {
     }
     final var end = this.path.get(this.path.size() - 1);
     if (this.next == this.path.size() - 1) {
-      return nextToArrived(target, Float.MAX_VALUE) && this.grid.walkableLine(this.feet, target);
+      return (nextToArrived(target, Float.MAX_VALUE) || shutOutOfSpot(target))
+          && this.grid.walkableLine(this.feet, target);
     }
     if (!waypointTaken(target) || !this.grid.walkableLine(this.feet, target)) {
       return false;
@@ -1286,6 +1377,50 @@ public class NavAgent extends Component {
     final boolean joins = nextToArrived(end, flat(end));
     this.reachableOnly = false;
     return joins;
+  }
+
+  /**
+   * True if its spot is shut in by agents that arrived at spots packed round it (#84): it stands within two diameters
+   * (its and theirs) and {@link #stopDistance} of {@code goal} (the path's end), and within {@link #stopDistance} of
+   * the edge of an agent that has arrived at a spot less than two diameters from its own, stands nearer {@code goal}
+   * than itself, on its floor, and that it can walk straight to. Spots 0.8 m apart leave gaps of 0.2 m between capsules
+   * of 0.3 m radius: one whose neighbours all arrived first could never get in and planned again for ever.
+   */
+  private boolean shutOutOfSpot(Vector3f goal) {
+    final float distance = flat(goal);
+    this.neighbours.clear();
+    final float reach = this.radius + this.stopDistance
+        + Math.max(this.grid.settings().agentRadius * 2f, this.grid.agents.maxRadius());
+    this.grid.agents.near(this, this.feet.x, this.feet.z, reach, this.neighbours);
+    final float floor = this.grid.settings().agentHeight;
+    for (int i = 0; i < this.neighbours.size(); i++) {
+      final var a = this.neighbours.get(i);
+      if (!a.arrived || a.hasDestination || !a.isEnabled()) {
+        continue;
+      }
+      final float together = this.radius + a.radius;
+      final float packed = 2f * together;
+      final float sx = a.destination.x - this.destination.x;
+      final float sz = a.destination.z - this.destination.z;
+      if (distance > packed + this.stopDistance || sx * sx + sz * sz >= packed * packed
+          || Math.abs(a.destination.y - this.destination.y) >= floor) {
+        continue;
+      }
+      a.flatPosition(this.other);
+      if (Math.abs(this.other.y - this.feet.y) >= floor) {
+        continue;
+      }
+      final float reachTo = together + this.stopDistance;
+      final float ox = this.other.x - this.feet.x;
+      final float oz = this.other.z - this.feet.z;
+      final float gx = this.other.x - goal.x;
+      final float gz = this.other.z - goal.z;
+      if (ox * ox + oz * oz <= reachTo * reachTo && gx * gx + gz * gz < distance * distance
+          && this.grid.walkableLine(this.feet, this.probe.set(this.other.x, this.feet.y, this.other.z))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
