@@ -1,5 +1,6 @@
 package engine.core;
 
+import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
@@ -12,6 +13,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -80,7 +82,8 @@ import lombok.extern.slf4j.Slf4j;
  * System properties: {@code engine.debugGL=true} wraps GL in {@link DebugGL3}; {@code engine.exitAfterFrames=N} closes
  * the window after N rendered frames (smoke tests); {@code engine.captureMouse=false} starts with a free pointer;
  * {@code engine.screenshot=file.png} saves the last frame before exiting (with {@code exitAfterFrames}) or, with
- * {@code engine.screenshotFrame=N}, frame N. A screenshot can also be requested with {@link #saveScreenshot}.
+ * {@code engine.screenshotFrame=N}, frame N. Game code can request screenshots with {@link #saveScreenshot}: each call
+ * saves the next rendered frame, independent of {@code exitAfterFrames} and {@code screenshotFrame}.
  * {@code engine.audio=false} turns sound off; without a sound device it is off anyway (the engine never fails to
  * start because of sound). {@code engine.gamepads=false} skips looking for gamepads. {@code engine.fullscreen} and
  * {@code engine.vsync} override the config.
@@ -158,10 +161,9 @@ public class Engine {
   private final AtomicBoolean audioClosed = new AtomicBoolean();
   private final int exitAfterFrames = Integer.getInteger("engine.exitAfterFrames", 0);
   private volatile BooleanSupplier clickCaptures = () -> true;
-  private volatile Path screenshot = System.getProperty("engine.screenshot") != null
-      ? Path.of(System.getProperty("engine.screenshot"))
-      : null;
-  private final long screenshotFrame = Long.getLong("engine.screenshotFrame", 0L);
+  private final ScreenshotRequests screenshots = new ScreenshotRequests(
+      System.getProperty("engine.screenshot") != null ? Path.of(System.getProperty("engine.screenshot")) : null,
+      Long.getLong("engine.screenshotFrame", 0L), this.exitAfterFrames);
 
   private GLWindow window;
   private Animator animator;
@@ -594,27 +596,76 @@ public class Engine {
     log.info("Engine stopped after {} frames", this.frameCount);
   }
 
-  /** Saves the next rendered frame as a PNG; safe to call from any thread. */
+  /**
+   * Saves the next rendered frame as a PNG; safe to call from any thread. Requests are queued: every call writes its own
+   * file, also when several calls come before the same frame (each file then shows that frame). This does not depend
+   * on {@code engine.exitAfterFrames} or {@code engine.screenshotFrame}; those only time the {@code engine.screenshot}
+   * property. Without a window ({@link #isHeadless()}) nothing is drawn, so the request is ignored (debug log).
+   */
   public void saveScreenshot(Path file) {
-    this.screenshot = file;
+    if (this.headless) {
+      log.debug("No screenshot {} without a window", file);
+      return;
+    }
+    this.screenshots.request(file);
   }
 
   private void captureIfRequested(int width, int height) {
-    final var file = this.screenshot;
-    if (file == null) {
+    final List<Path> due = this.screenshots.due(this.frameCount);
+    if (due.isEmpty()) {
       return;
     }
-    final boolean due = this.screenshotFrame > 0 ? this.frameCount == this.screenshotFrame
-        : this.exitAfterFrames <= 0 || this.frameCount >= this.exitAfterFrames;
-    if (!due) {
-      return;
-    }
-    this.screenshot = null;
+    final BufferedImage image;
     try {
-      ImageIO.write(this.backend.readPixels(width, height).toBufferedImage(), "png", file.toFile());
-      log.info("Saved screenshot {}", file.toAbsolutePath());
-    } catch (IOException | RuntimeException e) {
-      log.error("Could not save screenshot {}", file, e);
+      image = this.backend.readPixels(width, height).toBufferedImage();
+    } catch (RuntimeException e) {
+      log.error("Could not read the frame for screenshots {}", due, e);
+      return;
+    }
+    for (final Path file : due) {
+      try {
+        ImageIO.write(image, "png", file.toFile());
+        log.info("Saved screenshot {}", file.toAbsolutePath());
+      } catch (IOException | RuntimeException e) {
+        log.error("Could not save screenshot {}", file, e);
+      }
+    }
+  }
+
+  /**
+   * Decides which screenshots a rendered frame saves; needs no GL context, so it is tested headless. Requests from
+   * {@link #saveScreenshot} are due on the next frame asked about; the {@code engine.screenshot} property is due on
+   * frame {@code screenshotFrame} if set, otherwise on the last frame ({@code exitAfterFrames}) or, without either, on
+   * the first frame. Requests may come from any thread; {@link #due} is called by the render thread.
+   */
+  static final class ScreenshotRequests {
+    private final ConcurrentLinkedQueue<Path> requested = new ConcurrentLinkedQueue<>();
+    private Path property;
+    private final long propertyFrame;
+    private final int exitAfterFrames;
+
+    ScreenshotRequests(Path property, long propertyFrame, int exitAfterFrames) {
+      this.property = property;
+      this.propertyFrame = propertyFrame;
+      this.exitAfterFrames = exitAfterFrames;
+    }
+
+    void request(Path file) {
+      this.requested.add(file);
+    }
+
+    /** The files to save from rendered frame {@code frame} (counted from 1), in request order; removes them. */
+    List<Path> due(long frame) {
+      final List<Path> files = new ArrayList<>();
+      for (Path file; (file = this.requested.poll()) != null;) {
+        files.add(file);
+      }
+      if (this.property != null && (this.propertyFrame > 0 ? frame == this.propertyFrame
+          : this.exitAfterFrames <= 0 || frame >= this.exitAfterFrames)) {
+        files.add(this.property);
+        this.property = null;
+      }
+      return files;
     }
   }
 
