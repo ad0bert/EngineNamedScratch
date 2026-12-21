@@ -209,4 +209,122 @@ class CharacterControllerSteepSlideTest {
       }
     }
   }
+
+  /** A flat floor (top at y = 0) and a character standing on it at the origin, not walking. */
+  private static World standing(Entity... ceiling) {
+    final var physics = new PhysicsSystem(new MessageService());
+    final var scene = new Scene();
+    final var floor = new Entity("floor");
+    floor.transform().position().set(0f, -0.5f, 0f);
+    floor.add(new BoxCollider(50f, 0.5f, 50f));
+    scene.add(floor);
+    for (final var e : ceiling) {
+      scene.add(e);
+    }
+    final var e = new Entity("character");
+    e.add(new CapsuleCollider(RADIUS, HALF));
+    final var c = e.add(new CharacterController());
+    e.transform().position().set(0f, HALF + RADIUS + 0.01f, 0f);
+    scene.add(e);
+    scene.flush();
+    return new World(physics, scene, e, c);
+  }
+
+  /** Settles on the floor, jumps straight up at {@code speed} and returns how far from the origin it lands. */
+  private static float jumpAndLand(World w, int hz, float speed, String what) {
+    final float dt = 1f / hz;
+    for (int step = 0; step < hz / 4; step++) {
+      w.physics().update(w.scene(), dt);
+    }
+    assertTrue(w.controller().isGrounded(), what + ": not standing before the jump");
+    assertTrue(w.controller().jump(speed), what + ": jump refused");
+    boolean left = false;
+    for (int step = 0; step < 3 * hz; step++) {
+      w.physics().update(w.scene(), dt);
+      if (!w.controller().isGrounded()) {
+        left = true;
+      } else if (left) {
+        final var p = w.position();
+        return (float) Math.hypot(p.x, p.z);
+      }
+    }
+    throw new AssertionError(what + ": never landed");
+  }
+
+  /**
+   * Jumping straight up into the edge of an overhang (its underside at y = 2.1, starting at x = {@code edge}) bumps the
+   * head and lands where it took off. Only a steep slope below builds up slide speed: a ceiling's edge must not turn
+   * the jump into a sideways flight (#116 lands within 0.06 m; with the slide kept from every surface it was 3 m).
+   */
+  @Test
+  void standingJumpIntoAnOverhangEdgeLandsWhereItTookOff() {
+    for (final float edge : new float[] { 0.1f, 0.25f }) {
+      for (final int hz : RATES) {
+        final var overhang = new Entity("overhang");
+        overhang.transform().position().set(edge + 5f, 2.3f, 0f);
+        overhang.add(new BoxCollider(5f, 0.2f, 5f));
+        final String what = "edge at x = " + edge + ", " + hz + " Hz";
+        final float away = jumpAndLand(standing(overhang), hz, 7f, what);
+        assertTrue(away <= 0.1f, what + ": landed " + away + " m from where it took off");
+      }
+    }
+  }
+
+  /**
+   * Jumping straight up into a ceiling tilted 30 / 50 / 70 degrees deflects the character along it during the contact,
+   * as before (#116: up to 0.04 / 0.24 / 0.55 m), but keeps no sideways speed from it (it was 1.8 / 3.9 / 4.0 m).
+   */
+  @Test
+  void standingJumpIntoATiltedCeilingLandsWhereItTookOff() {
+    final float[] tilts = { 30f, 50f, 70f };
+    final float[] bounds = { 0.1f, 0.3f, 0.6f };
+    for (int i = 0; i < tilts.length; i++) {
+      for (final int hz : RATES) {
+        final var roof = new Entity("roof");
+        roof.transform().position().set(0f, 2.6f, 0f);
+        roof.transform().setEulerDegrees(0f, 0f, tilts[i]);
+        roof.add(new BoxCollider(5f, 0.2f, 5f));
+        final String what = "ceiling tilted " + tilts[i] + " degrees, " + hz + " Hz";
+        final float away = jumpAndLand(standing(roof), hz, 8f, what);
+        assertTrue(away <= bounds[i], what + ": landed " + away + " m from where it took off");
+      }
+    }
+  }
+
+  /**
+   * {@link CharacterController#restore} in the middle of a steep slide, then the same steps again, replays the same
+   * path: the slide speed is taken back from the saved velocity less the saved walk velocity (networked prediction).
+   * It replays to within 1e-4 m on the box and the mesh, and within 0.005 m on the heightfield walking along the slope
+   * (contacts on its grid lines); restarting from no slide speed was 0.1 m off after 0.1 s.
+   */
+  @Test
+  void restoreMidSlideReplaysTheSamePath() {
+    final float[][] walks = { { 0f, 0f }, { WALK, 0f }, { 0f, WALK }, { -WALK, 0f } };
+    for (final var kind : Ground.values()) {
+      for (final int hz : RATES) {
+        for (final float[] walk : walks) {
+          final String what = kind + " " + hz + " Hz walk (" + walk[0] + ", " + walk[1] + ")";
+          final float dt = 1f / hz;
+          final var w = world(kind, false, 5f, walk[0], walk[1]);
+          final var c = w.controller();
+          for (int step = 0; step < hz / 2; step++) {
+            w.physics().update(w.scene(), dt);
+          }
+          final var saved = c.save(new CharacterController.State());
+          final int steps = hz / 2;
+          final var path = new Vector3f[steps];
+          for (int step = 0; step < steps; step++) {
+            w.physics().update(w.scene(), dt);
+            path[step] = new Vector3f(w.position());
+          }
+          c.restore(saved);
+          for (int step = 0; step < steps; step++) {
+            w.physics().update(w.scene(), dt);
+            final float off = path[step].distance(w.position());
+            assertTrue(off <= 0.01f, what + ": replay " + off + " m off the first run at step " + step);
+          }
+        }
+      }
+    }
+  }
 }

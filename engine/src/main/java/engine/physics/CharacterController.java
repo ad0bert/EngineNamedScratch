@@ -29,7 +29,8 @@ import engine.ecs.Scene;
  * <li>in the air, slides down slopes too steep to stand on as down a frictionless slope, at a speed that does not
  * depend on the frame rate, whether it walks into them or not; walking into them does not climb them. The speed the
  * slide builds up along the ground stays with it in the air until it lands, then it walks at its {@link #walk}
- * velocity again;</li>
+ * velocity again. Only such slopes below it build up that speed: bumping into a ceiling, an overhang's edge or a wall
+ * in the air does not send it sideways;</li>
  * <li>rides what it stands on (kinematic or dynamic bodies, static colliders moved by code) and pushes dynamic bodies
  * out of its way as if it weighed {@link #mass} kilograms;</li>
  * <li>is pushed out of colliders that move into it.</li>
@@ -53,7 +54,11 @@ public class CharacterController extends Component {
   public float stepHeight = 0.35f;
   /** Steepest slope it walks on; steeper ones are walls (it slides down them when falling). */
   public float maxSlopeDegrees = 50f;
-  /** Gap kept between the capsule and everything, so it never starts a move touching a surface. */
+  /**
+   * Gap kept between the capsule and everything, so it never starts a move touching a surface. Must be greater than 0:
+   * with no gap, sweeps start touching what it slides along, and sliding down a steep slope in the air depends on the
+   * frame rate.
+   */
   public float skinWidth = 0.02f;
   /** How far down it follows the ground while walking (down slopes and steps) instead of starting to fall. */
   public float snapDistance = 0.3f;
@@ -82,6 +87,9 @@ public class CharacterController extends Component {
   // horizontal direction out of the steep slope touched in the last step (zero: none), so walking into it does not
   // cancel the slide
   private final Vector3f slideWall = new Vector3f();
+  // restore() in the air: slideVelocity holds the saved velocity less the saved walk until the next step checks it
+  private boolean restoredSlide;
+  private final Vector3f restoredWalk = new Vector3f();
   private float jumpSpeed;
   private boolean jumpRequested;
   private boolean grounded;
@@ -131,7 +139,9 @@ public class CharacterController extends Component {
 
   /**
    * Puts the character back to a saved state: position, velocity, walking, on the ground or not. A pending jump is
-   * dropped, and it does not ride its old ground at the next step (the ground is found again).
+   * dropped, and it does not ride its old ground at the next step (the ground is found again). In the air beside a slope
+   * too steep to stand on, the next step takes the speed it was sliding down that slope from the saved velocity less
+   * the saved walk velocity.
    */
   public void restore(State state) {
     entity().transform().position().set(state.position);
@@ -142,8 +152,19 @@ public class CharacterController extends Component {
     this.jumpRequested = false;
     this.ground = null;
     this.hasGroundPose = false;
-    this.slideVelocity.zero();
     this.slideWall.zero();
+    if (state.grounded) {
+      this.slideVelocity.zero();
+      this.restoredSlide = false;
+    } else {
+      // rebuilt at the next step if a steep slope is beside it (rebuildSlide)
+      this.slideVelocity.set(state.velocity.x - state.walk.x, 0f, state.velocity.z - state.walk.z);
+      this.restoredWalk.set(state.walk.x, 0f, state.walk.z);
+      this.restoredSlide = this.slideVelocity.lengthSquared() > 1e-8f;
+      if (!this.restoredSlide) {
+        this.slideVelocity.zero();
+      }
+    }
   }
 
   // scratch
@@ -233,6 +254,7 @@ public class CharacterController extends Component {
     this.velocity.zero();
     this.slideVelocity.zero();
     this.slideWall.zero();
+    this.restoredSlide = false;
     this.grounded = false;
     this.hasGroundPose = false;
     this.airTime = Float.MAX_VALUE;
@@ -311,6 +333,12 @@ public class CharacterController extends Component {
     } else {
       this.velocity.y += physics.gravity.y * this.gravityScale * dt;
       this.velocity.y = Math.max(this.velocity.y, -this.maxFallSpeed);
+    }
+    if (this.restoredSlide) {
+      this.restoredSlide = false;
+      if (!wasGrounded && !jumping) {
+        rebuildSlide(physics, scene);
+      }
     }
     if (wasGrounded || jumping) {
       this.slideVelocity.zero();
@@ -516,11 +544,21 @@ public class CharacterController extends Component {
         this.velocity.fma(-into, n); // stop moving into it (landing, hitting the head, walls)
       }
       if (this.airMove) {
+        final boolean steepBelow = !walkable(n) && n.y > 0f && this.wall.lengthSquared() > 1e-8f;
         final float slideInto = this.slideU.dot(n);
         if (slideInto < 0f) {
+          final float before = this.slideU.x * this.slideU.x + this.slideU.z * this.slideU.z;
           this.slideU.fma(-slideInto, n); // the slide's velocity goes on along the surface (#118)
+          final float after = this.slideU.x * this.slideU.x + this.slideU.z * this.slideU.z;
+          if (!steepBelow && after > before) {
+            // only a steep slope below builds up slide speed: a ceiling, an overhang's edge or a wall may take
+            // horizontal speed away but must not turn a jump or a fall into a sideways one (#118)
+            final float keep = before > 0f ? (float) Math.sqrt(before / after) : 0f;
+            this.slideU.x *= keep;
+            this.slideU.z *= keep;
+          }
         }
-        if (!walkable(n) && n.y > 0f && this.wall.lengthSquared() > 1e-8f) {
+        if (steepBelow) {
           this.touchedSteep = true;
           this.steepNormal.set(n);
           keepSkin(physics, scene, n, (approachGap - travel) * Math.max(0f, -this.dir.dot(n)));
@@ -559,6 +597,32 @@ public class CharacterController extends Component {
       d = Math.min(d, Math.max(0f, this.cast.best - this.skinWidth));
     }
     translate(this.outward.x * d, 0f, this.outward.z * d);
+  }
+
+  /**
+   * After {@link #restore} in the air: {@link #slideVelocity} holds the saved velocity less the saved walk velocity.
+   * That is the slide's speed only beside a slope too steep to stand on, found by looking a little way against it; the
+   * part of the saved walk that went into that slope was blocked, so it is given back. Anywhere else (a ceiling or a
+   * wall turned the saved velocity) it starts from no slide speed, as before (#118).
+   */
+  private void rebuildSlide(PhysicsSystem physics, Scene scene) {
+    this.dir.set(this.slideVelocity).normalize().negate();
+    if (!sweep(physics, scene, this.dir, 3f * this.skinWidth + 0.05f)) {
+      this.slideVelocity.zero();
+      return;
+    }
+    final var n = this.cast.bestNormal;
+    if (walkable(n) || n.y <= 0f || this.wall.set(n.x, 0f, n.z).lengthSquared() <= 1e-8f) {
+      this.slideVelocity.zero();
+      return;
+    }
+    this.wall.normalize();
+    final float walkInto = this.restoredWalk.dot(this.wall);
+    if (walkInto < 0f) {
+      this.slideVelocity.fma(walkInto, this.wall);
+    }
+    this.steepNormal.set(n);
+    this.slideWall.set(this.wall);
   }
 
   /**
