@@ -26,6 +26,10 @@ import engine.ecs.Scene;
  * ones as walls;</li>
  * <li>stays on the ground walking down slopes and steps (up to {@link #snapDistance}), falls with the system's gravity
  * otherwise;</li>
+ * <li>in the air, slides down slopes too steep to stand on as down a frictionless slope, at a speed that does not
+ * depend on the frame rate, whether it walks into them or not; walking into them does not climb them. The speed the
+ * slide builds up along the ground stays with it in the air until it lands, then it walks at its {@link #walk}
+ * velocity again;</li>
  * <li>rides what it stands on (kinematic or dynamic bodies, static colliders moved by code) and pushes dynamic bodies
  * out of its way as if it weighed {@link #mass} kilograms;</li>
  * <li>is pushed out of colliders that move into it.</li>
@@ -66,10 +70,18 @@ public class CharacterController extends Component {
   /** Layers that block it ({@link Collider#layer}). */
   public int layerMask = ~0;
 
-  /** Current velocity; its horizontal part is replaced by {@link #walk} every step, its vertical part by gravity. */
+  /**
+   * Current velocity; its horizontal part is replaced by {@link #walk} every step (plus, in the air, what sliding down a
+   * slope too steep to stand on has built up), its vertical part by gravity.
+   */
   public final Vector3f velocity = new Vector3f();
 
   private final Vector3f walkVelocity = new Vector3f();
+  // horizontal speed built up sliding down slopes too steep to stand on, kept in the air until it lands (#118)
+  private final Vector3f slideVelocity = new Vector3f();
+  // horizontal direction out of the steep slope touched in the last step (zero: none), so walking into it does not
+  // cancel the slide
+  private final Vector3f slideWall = new Vector3f();
   private float jumpSpeed;
   private boolean jumpRequested;
   private boolean grounded;
@@ -130,6 +142,8 @@ public class CharacterController extends Component {
     this.jumpRequested = false;
     this.ground = null;
     this.hasGroundPose = false;
+    this.slideVelocity.zero();
+    this.slideWall.zero();
   }
 
   // scratch
@@ -147,6 +161,12 @@ public class CharacterController extends Component {
   private final Vector3f tmp = new Vector3f();
   private final Vector3f start = new Vector3f();
   private final Vector3f shift = new Vector3f();
+  // the slide's own velocity during the air move: slideVelocity plus the vertical velocity, without walking (#118)
+  private final Vector3f slideU = new Vector3f();
+  private final Vector3f steepNormal = new Vector3f();
+  private final Vector3f outward = new Vector3f();
+  private boolean touchedSteep;
+  private boolean airMove;
   private final Matrix4f matrix = new Matrix4f();
   private Entity self;
   private final Predicate<Collider> blocks = c -> !c.trigger && c.entity() != this.self
@@ -171,6 +191,10 @@ public class CharacterController extends Component {
   /**
    * Jumps at the next step with this upward speed (m/s) if it is on the ground then, or left it less than
    * {@link #coyoteTime} ago. Returns whether it can jump now.
+   *
+   * <p>
+   * A jump slower than the ground rises under a running character (for example {@code jump(2f)} at 8.5 m/s up a slope
+   * rising 0.3 m per metre, which rises 2.55 m/s) hugs the slope and lands on it again after a few steps.
    */
   public boolean jump(float speed) {
     this.jumpSpeed = speed;
@@ -207,6 +231,8 @@ public class CharacterController extends Component {
     final var t = entity().transform();
     t.translateWorld(t.worldPosition(this.tmp).negate().add(position));
     this.velocity.zero();
+    this.slideVelocity.zero();
+    this.slideWall.zero();
     this.grounded = false;
     this.hasGroundPose = false;
     this.airTime = Float.MAX_VALUE;
@@ -286,8 +312,17 @@ public class CharacterController extends Component {
       this.velocity.y += physics.gravity.y * this.gravityScale * dt;
       this.velocity.y = Math.max(this.velocity.y, -this.maxFallSpeed);
     }
+    if (wasGrounded || jumping) {
+      this.slideVelocity.zero();
+      this.slideWall.zero();
+    }
     this.velocity.x = this.walkVelocity.x;
     this.velocity.z = this.walkVelocity.z;
+    final float walkIntoSlope = this.velocity.dot(this.slideWall);
+    if (walkIntoSlope < 0f) {
+      this.velocity.fma(-walkIntoSlope, this.slideWall); // walking into the steep slope it slides down: blocked (#118)
+    }
+    this.velocity.add(this.slideVelocity.x, 0f, this.slideVelocity.z);
 
     // rising before the move (a jump, or still going up in the air): the slide can turn a fall into a velocity up a
     // walkable slope, which must not count as rising (#110)
@@ -297,13 +332,29 @@ public class CharacterController extends Component {
       walkOnGround(physics, scene, dt);
     } else {
       final float vyBefore = this.velocity.y;
+      this.slideU.set(this.slideVelocity.x, vyBefore, this.slideVelocity.z);
+      this.touchedSteep = false;
+      this.airMove = true;
       slide(physics, scene, this.delta.set(this.velocity).mul(dt), false, dt);
+      this.airMove = false;
       // in the air, sliding along a slope must not add upward speed: otherwise brushing an uphill slope while rising
       // turns the walk into a climb that keeps the character "rising" and it never lands (#110)
       this.velocity.y = Math.min(this.velocity.y, Math.max(vyBefore, 0f));
+      // the slide's own velocity, along the surfaces it touched, is kept for the next step: resetting it to the walk
+      // velocity every step lost the speed built up along a steep slope and made the slide depend on the frame rate
+      // (#118)
+      this.slideVelocity.set(this.slideU.x, 0f, this.slideU.z);
+      if (this.touchedSteep) {
+        this.velocity.y = Math.min(this.velocity.y, this.slideU.y);
+        this.slideWall.set(this.steepNormal.x, 0f, this.steepNormal.z).normalize();
+      } else if (this.slideWall.lengthSquared() > 0f && !nearSteep(physics, scene)) {
+        this.slideWall.zero(); // left the steep slope: walking towards it again moves it there
+      }
     }
     probeGround(physics, scene, rising);
     if (this.grounded) {
+      this.slideVelocity.zero(); // landed: walks at its walk velocity again
+      this.slideWall.zero();
       this.airTime = 0f;
       this.velocity.y = 0f; // standing: also drops what sliding onto a slope turned upwards
     } else if (this.airTime != Float.MAX_VALUE) {
@@ -418,6 +469,7 @@ public class CharacterController extends Component {
         return;
       }
       final float travel = Math.max(0f, this.cast.best - this.skinWidth);
+      final float approachGap = this.cast.best;
       translate(this.dir.x * travel, this.dir.y * travel, this.dir.z * travel);
       final var hit = this.cast.bestCollider;
       final var n = this.normal.set(this.cast.bestNormal);
@@ -463,6 +515,17 @@ public class CharacterController extends Component {
       if (into < 0f) {
         this.velocity.fma(-into, n); // stop moving into it (landing, hitting the head, walls)
       }
+      if (this.airMove) {
+        final float slideInto = this.slideU.dot(n);
+        if (slideInto < 0f) {
+          this.slideU.fma(-slideInto, n); // the slide's velocity goes on along the surface (#118)
+        }
+        if (!walkable(n) && n.y > 0f && this.wall.lengthSquared() > 1e-8f) {
+          this.touchedSteep = true;
+          this.steepNormal.set(n);
+          keepSkin(physics, scene, n, (approachGap - travel) * Math.max(0f, -this.dir.dot(n)));
+        }
+      }
       if (hasPlane && this.remaining.dot(this.lastPlane) < 0f) {
         // squeezed between two surfaces: along their crease, or stop in a corner
         this.tmp.set(this.lastPlane).cross(n);
@@ -477,6 +540,42 @@ public class CharacterController extends Component {
       this.lastPlane.set(n);
       hasPlane = true;
     }
+  }
+
+  /**
+   * Moves the capsule horizontally out of the steep slope {@code n} (in {@link #wall}) until it is {@link #skinWidth}
+   * from it again, {@code gap} being how far it is now. The move stops {@link #skinWidth} short of the slope along its
+   * direction, which leaves it closer than that to the slope's surface when it slides along it; so close, the next
+   * sweeps along the slope start touching it and the slide stalls (#118). Going out horizontally does not lift it.
+   */
+  private void keepSkin(PhysicsSystem physics, Scene scene, Vector3f n, float gap) {
+    final float out = this.wall.dot(n);
+    if (gap >= this.skinWidth || out < 1e-3f) {
+      return;
+    }
+    float d = (this.skinWidth - gap) / out;
+    this.outward.set(this.wall);
+    if (sweep(physics, scene, this.outward, d + this.skinWidth)) {
+      d = Math.min(d, Math.max(0f, this.cast.best - this.skinWidth));
+    }
+    translate(this.outward.x * d, 0f, this.outward.z * d);
+  }
+
+  /**
+   * Whether a slope too steep to stand on is still just beside the capsule (it slid along it without touching it in
+   * this step), on the side of {@link #slideWall}.
+   */
+  private boolean nearSteep(PhysicsSystem physics, Scene scene) {
+    if (!sweep(physics, scene, this.dir.set(this.steepNormal).negate(), 2f * this.skinWidth)) {
+      return false;
+    }
+    final var n = this.cast.bestNormal;
+    if (walkable(n) || n.y <= 0f || this.wall.set(n.x, 0f, n.z).lengthSquared() <= 1e-8f) {
+      return false;
+    }
+    this.steepNormal.set(n);
+    this.slideWall.set(this.wall).normalize();
+    return true;
   }
 
   /** Gives a dynamic body in the way the momentum of an inelastic collision with the character. */
