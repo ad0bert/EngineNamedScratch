@@ -104,9 +104,9 @@ public class CylinderCollider extends Collider {
       float rz = d.z - du * this.u.z;
       final float len = (float) Math.sqrt(rx * rx + ry * ry + rz * rz);
       if (len < 1e-9f) {
-        rx = this.e1.x;
-        ry = this.e1.y;
-        rz = this.e1.z;
+        rx = this.e1.x * this.r;
+        ry = this.e1.y * this.r;
+        rz = this.e1.z * this.r;
       } else {
         rx *= this.r / len;
         ry *= this.r / len;

@@ -538,6 +538,11 @@ final class ConvexTests {
         // ends are always a parallelogram) has no reliable side, and noise could skip every face and report the cores
         // overlapping. Such faces are always tested, which is exact while the origin is outside (the closest point is
         // then on a face) (#88); an origin inside so flat a tetrahedron is at most that far off it.
+        // A sliver (one far vertex and three close together) has face normals that are noisy over its long edges, and
+        // its near-flat vertices can land just past that tolerance on the wrong side. The origin is inside only if it
+        // is no farther from each face's plane than the opposite vertex (its weight there is origin / side <= 1), so
+        // when every face is skipped but some face's plane is farther from the origin than its vertex, the origin is
+        // outside after all and the nearest of all four faces is taken (#88).
         float scale = 0f;
         for (int i = 0; i < 4; i++) {
           scale = Math.max(scale, sc.w[i].lengthSquared());
@@ -545,27 +550,38 @@ final class ConvexTests {
         final float flat = 1e-5f * (float) Math.sqrt(scale);
         float best = Float.MAX_VALUE;
         int bestFace = -1;
-        for (int f = 0; f < 4; f++) {
-          final int i0 = f == 0 ? 1 : 0;
-          final int i1 = f <= 1 ? 2 : 1;
-          final int i2 = f <= 2 ? 3 : 2;
-          final var p0 = sc.w[i0];
-          final var nrm = sc.t1.set(sc.w[i1]).sub(p0).cross(sc.t2.set(sc.w[i2]).sub(p0));
-          final float side = nrm.dot(sc.t2.set(sc.w[f]).sub(p0));
-          final float origin = -nrm.dot(p0);
-          if (Math.abs(side) > flat * nrm.length() && side * origin >= 0f) {
-            continue; // the origin is on the same side as the opposite vertex
+        boolean outside = false;
+        for (int pass = 0; pass < 2 && bestFace < 0; pass++) {
+          if (pass == 1 && !outside) {
+            return false; // the origin is inside the tetrahedron
           }
-          triangleWeights(p0, sc.w[i1], sc.w[i2], sc);
-          sc.t1.zero().fma(sc.bary[0], p0).fma(sc.bary[1], sc.w[i1]).fma(sc.bary[2], sc.w[i2]);
-          final float dist = sc.t1.lengthSquared();
-          if (dist < best) {
-            best = dist;
-            bestFace = f;
-            System.arraycopy(sc.bary, 0, sc.bestBary, 0, 3);
-            sc.tri[0] = i0;
-            sc.tri[1] = i1;
-            sc.tri[2] = i2;
+          for (int f = 0; f < 4; f++) {
+            final int i0 = f == 0 ? 1 : 0;
+            final int i1 = f <= 1 ? 2 : 1;
+            final int i2 = f <= 2 ? 3 : 2;
+            final var p0 = sc.w[i0];
+            if (pass == 0) {
+              final var nrm = sc.t1.set(sc.w[i1]).sub(p0).cross(sc.t2.set(sc.w[i2]).sub(p0));
+              final float side = nrm.dot(sc.t2.set(sc.w[f]).sub(p0));
+              final float origin = -nrm.dot(p0);
+              final float noise = flat * nrm.length();
+              if (Math.abs(side) > noise && side * origin >= 0f) {
+                // the origin is on the same side as the opposite vertex; past it, it is outside the tetrahedron
+                outside |= Math.abs(origin) > Math.abs(side) + noise;
+                continue;
+              }
+            }
+            triangleWeights(p0, sc.w[i1], sc.w[i2], sc);
+            sc.t1.zero().fma(sc.bary[0], p0).fma(sc.bary[1], sc.w[i1]).fma(sc.bary[2], sc.w[i2]);
+            final float dist = sc.t1.lengthSquared();
+            if (dist < best) {
+              best = dist;
+              bestFace = f;
+              System.arraycopy(sc.bary, 0, sc.bestBary, 0, 3);
+              sc.tri[0] = i0;
+              sc.tri[1] = i1;
+              sc.tri[2] = i2;
+            }
           }
         }
         if (bestFace < 0) {
@@ -618,57 +634,74 @@ final class ConvexTests {
     return slot + 1;
   }
 
-  /** Barycentric weights of the point of triangle abc closest to the origin (Ericson 5.1.5), into {@code bary}. */
+  /**
+   * Barycentric weights of the point of triangle abc closest to the origin (Ericson 5.1.5), into {@code bary}. In
+   * double: for a sliver (one far vertex, two close together) the products below cancel to a tiny area, and float
+   * rounding moved the point by centimetres, so GJK stopped at a simplex that looked no nearer (#88).
+   */
   private static void triangleWeights(Vector3f a, Vector3f b, Vector3f c, Scratch sc) {
     final float[] o = sc.bary;
-    final var ab = sc.t1.set(b).sub(a);
-    final var ac = sc.t2.set(c).sub(a);
-    final float d1 = -ab.dot(a);
-    final float d2 = -ac.dot(a);
-    if (d1 <= 0f && d2 <= 0f) {
+    final double ax = a.x;
+    final double ay = a.y;
+    final double az = a.z;
+    final double bx = b.x;
+    final double by = b.y;
+    final double bz = b.z;
+    final double cx = c.x;
+    final double cy = c.y;
+    final double cz = c.z;
+    final double abx = bx - ax;
+    final double aby = by - ay;
+    final double abz = bz - az;
+    final double acx = cx - ax;
+    final double acy = cy - ay;
+    final double acz = cz - az;
+    final double d1 = -(abx * ax + aby * ay + abz * az);
+    final double d2 = -(acx * ax + acy * ay + acz * az);
+    if (d1 <= 0.0 && d2 <= 0.0) {
       set(o, 1f, 0f, 0f);
       return;
     }
-    final float d3 = -ab.dot(b);
-    final float d4 = -ac.dot(b);
-    if (d3 >= 0f && d4 <= d3) {
+    final double d3 = -(abx * bx + aby * by + abz * bz);
+    final double d4 = -(acx * bx + acy * by + acz * bz);
+    if (d3 >= 0.0 && d4 <= d3) {
       set(o, 0f, 1f, 0f);
       return;
     }
-    final float vc = d1 * d4 - d3 * d2;
-    if (vc <= 0f && d1 >= 0f && d3 <= 0f) {
-      final float v = d1 / (d1 - d3);
+    final double vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+      final float v = (float) (d1 / (d1 - d3));
       set(o, 1f - v, v, 0f);
       return;
     }
-    final float d5 = -ab.dot(c);
-    final float d6 = -ac.dot(c);
-    if (d6 >= 0f && d5 <= d6) {
+    final double d5 = -(abx * cx + aby * cy + abz * cz);
+    final double d6 = -(acx * cx + acy * cy + acz * cz);
+    if (d6 >= 0.0 && d5 <= d6) {
       set(o, 0f, 0f, 1f);
       return;
     }
-    final float vb = d5 * d2 - d1 * d6;
-    if (vb <= 0f && d2 >= 0f && d6 <= 0f) {
-      final float w = d2 / (d2 - d6);
+    final double vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+      final float w = (float) (d2 / (d2 - d6));
       set(o, 1f - w, 0f, w);
       return;
     }
-    final float va = d3 * d6 - d5 * d4;
-    if (va <= 0f && d4 - d3 >= 0f && d5 - d6 >= 0f) {
-      final float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+    final double va = d3 * d6 - d5 * d4;
+    if (va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0) {
+      final float w = (float) ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
       set(o, 0f, 1f - w, w);
       return;
     }
-    final float sum = va + vb + vc;
-    if (!(sum > 1e-20f)) { // degenerate (flat) triangle: its nearest vertex
+    final double sum = va + vb + vc;
+    if (!(sum > 1e-20)) { // degenerate (flat) triangle: its nearest vertex
       final float la = a.lengthSquared();
       final float lb = b.lengthSquared();
       final float lc = c.lengthSquared();
       set(o, la <= lb && la <= lc ? 1f : 0f, lb < la && lb <= lc ? 1f : 0f, lc < la && lc < lb ? 1f : 0f);
       return;
     }
-    final float v = vb / sum;
-    final float w = vc / sum;
+    final float v = (float) (vb / sum);
+    final float w = (float) (vc / sum);
     set(o, 1f - v - w, v, w);
   }
 

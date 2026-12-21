@@ -17,6 +17,9 @@ import engine.ecs.Entity;
  * function scaled rounding noise along the axis up to the radius for nearly axial directions (a support point off
  * the cylinder), and GJK's tetrahedron test trusted the side of a vertex lying in its face's plane (a flat
  * tetrahedron, as a segment and a box edge make), so every face could be skipped and the origin taken as inside.
+ * Near contact the exact support then gave sliver tetrahedra and triangles (one far vertex, the others millimetres
+ * apart): the tetrahedron test now checks that an origin it would call inside is no farther from a face than that
+ * face's vertex, and the triangle's closest point is found in double.
  */
 class ConvexDistanceAccuracyTest {
   private static final double MM = 1e-3;
@@ -87,6 +90,21 @@ class ConvexDistanceAccuracyTest {
       final double dr = Math.max(radial - this.r, 0);
       final double da = Math.max(Math.abs(a) - this.h, 0);
       return Math.sqrt(dr * dr + da * da);
+    }
+
+    /** The point of the cylinder closest to p. */
+    double[] closest(double[] p) {
+      final double[] q = { p[0] - this.c[0], p[1] - this.c[1], p[2] - this.c[2] };
+      final double a = dot(q, this.u);
+      final double[] radial = { q[0] - a * this.u[0], q[1] - a * this.u[1], q[2] - a * this.u[2] };
+      final double len = Math.sqrt(dot(radial, radial));
+      final double along = Math.clamp(a, -this.h, this.h);
+      final double out = len > 0 ? Math.min(len, this.r) / len : 0;
+      final double[] o = new double[3];
+      for (int j = 0; j < 3; j++) {
+        o[j] = this.c[j] + along * this.u[j] + radial[j] * out;
+      }
+      return o;
     }
   }
 
@@ -331,6 +349,139 @@ class ConvexDistanceAccuracyTest {
       check.add(gap, coreGap - s.round - seg.r, coreGap, "pose " + i);
     }
     check.verify("capsule/sphere-cylinder", 8_000);
+  }
+
+  /**
+   * QA's repros from round 1 of #88: a pillar and a disc 3 mm from a capsule. With the exact cylinder support, GJK
+   * built a sliver tetrahedron (one far vertex, three rim points millimetres apart) whose nearly flat vertices were
+   * just past the flat tolerance on the wrong side of their noisy faces, so every face was skipped.
+   */
+  @Test
+  void capsuleThreeMillimetresFromAPillarOrDiscIsNotReportedOverlapping() {
+    sliverPose(0.25990215f, 3.4400668f, 2, new float[] { -0.2035079f, -1.9046681f, -2.5112581f },
+        new float[] { -0.40368554f, 0.1041907f, -0.7170843f, 0.5585449f },
+        new Vector3f(-1.9349294f, -2.3206122f, -3.506945f), new Vector3f(-2.2824326f, -2.7731729f, -2.0418608f),
+        0.23335037f, 0.002904);
+    sliverPose(0.8222919f, 0.037960924f, 0, new float[] { 1.7594328f, 1.6707721f, 1.1385717f },
+        new float[] { 0.44178668f, 0.4408485f, -0.26825026f, 0.7338385f },
+        new Vector3f(1.896345f, 2.5483503f, 0.67835796f), new Vector3f(2.6175473f, 3.1464088f, 1.749689f), 0.3534904f,
+        0.003245);
+  }
+
+  private static void sliverPose(float radius, float halfHeight, int axis, float[] position, float[] q, Vector3f a,
+      Vector3f b, float r, double expected) {
+    final var e = new Entity("cylinder");
+    final var cyl = new CylinderCollider(radius, halfHeight);
+    cyl.axis = axis;
+    e.add(cyl);
+    e.transform().position().set(position[0], position[1], position[2]);
+    e.transform().rotation().set(q[0], q[1], q[2], q[3]);
+    final var s = cyl.world();
+    final var core = new RefCylinder(d3(e.transform().position()), axes(q[0], q[1], q[2], q[3])[axis],
+        halfHeight - s.round, radius - s.round);
+    final double ref = segment(d3(a), d3(b), core::distance, null) - s.round - r;
+    assertEquals(expected, ref, 1e-5);
+
+    final var seg = new ConvexTests.SegmentShape();
+    seg.a.set(a);
+    seg.b.set(b);
+    seg.r = r;
+    final float gap = ConvexTests.surfaceDistance(seg, s, new Vector3f(), new Vector3f());
+    assertEquals(ref, gap, 1e-4, "r " + radius + ", h " + halfHeight);
+
+    // moving radially away from the cylinder must not hit it
+    final var away = new Vector3f(a).add(b).mul(0.5f).sub(s.c);
+    away.fma(-away.dot(s.u), s.u).normalize();
+    final var cast = new ShapeCast();
+    cast.reset(a, b, r, 5f);
+    cast.test(cyl, away);
+    assertNull(cast.bestCollider, "r " + radius + ", h " + halfHeight + ": hit at " + cast.best + " moving away");
+  }
+
+  /**
+   * Near contact at exact gaps: a capsule or sphere is moved along the exact separating normal of a tilted pillar,
+   * disc or pole, so the reference gap is known. Gaps of 1 to 5 mm are never reported overlapping and are within 1 mm;
+   * surfaces overlapping by 1 to 5 mm (cores apart) are within 1 mm; cores overlapping by 1 to 5 mm are always
+   * reported overlapping (no false negatives).
+   */
+  @Test
+  void capsuleAndSphereNearPillarsDiscsAndPolesAtExactGaps() {
+    // radius range, half height range
+    final float[][] families = { { 0.1f, 0.3f, 2f, 5f }, { 0.3f, 1f, 0.01f, 0.05f }, { 0.01f, 0.1f, 1f, 10f } };
+    final String[] names = { "pillar", "disc", "pole" };
+    final var rnd = new Random(8803);
+    final var e = new Entity("cylinder");
+    final var cyl = new CylinderCollider(1f, 1f);
+    e.add(cyl);
+    final var seg = new ConvexTests.SegmentShape();
+    final var n = new Vector3f();
+    final var p = new Vector3f();
+    for (int f = 0; f < families.length; f++) {
+      final var apart = new Check();
+      final var touching = new Check();
+      int coresOverlap = 0;
+      int missed = 0;
+      String firstMissed = "";
+      for (int i = 0; i < 12_000; i++) {
+        cyl.radius = range(rnd, families[f][0], families[f][1]);
+        cyl.halfHeight = range(rnd, families[f][2], families[f][3]);
+        cyl.axis = rnd.nextInt(3);
+        final float[] q = randomRotation(rnd);
+        final double[] u = pose(e, rnd, q)[cyl.axis];
+        final var s = cyl.world();
+        final double[] c = d3(e.transform().position());
+        final var core = new RefCylinder(c, u, cyl.halfHeight - s.round, cyl.radius - s.round);
+        final double[] a = { c[0] + 2 * rnd.nextGaussian(), c[1] + 2 * rnd.nextGaussian(),
+            c[2] + 2 * rnd.nextGaussian() };
+        final double[] b = i % 2 == 0 ? a.clone()
+            : new double[] { a[0] + 0.7 * rnd.nextGaussian(), a[1] + 0.7 * rnd.nextGaussian(),
+                a[2] + 0.7 * rnd.nextGaussian() };
+        final double r = range(rnd, 0.05f, 0.4f);
+        final double[] t = new double[1];
+        final double coreGap = segment(a, b, core::distance, t);
+        if (coreGap < 1e-3) {
+          continue;
+        }
+        // the exact separating normal at the closest points
+        final double[] pa = lerp(a, b, t[0]);
+        final double[] pc = core.closest(pa);
+        final double[] normal = { pa[0] - pc[0], pa[1] - pc[1], pa[2] - pc[2] };
+        final double len = Math.sqrt(dot(normal, normal));
+        final int mode = i % 3; // 0: apart by 1-5 mm, 1: surfaces overlap by 1-5 mm, 2: cores overlap by 1-5 mm
+        final double amount = 1e-3 + 4e-3 * rnd.nextDouble();
+        final double shift = switch (mode) {
+          case 0 -> amount + s.round + r - coreGap;
+          case 1 -> -amount + s.round + r - coreGap;
+          default -> -amount - coreGap;
+        };
+        if (mode == 1 && coreGap + shift < 2e-3) {
+          continue; // the cores would overlap too
+        }
+        seg.a.set((float) (a[0] + shift * normal[0] / len), (float) (a[1] + shift * normal[1] / len),
+            (float) (a[2] + shift * normal[2] / len));
+        seg.b.set((float) (b[0] + shift * normal[0] / len), (float) (b[1] + shift * normal[1] / len),
+            (float) (b[2] + shift * normal[2] / len));
+        seg.r = (float) r;
+        final float gap = ConvexTests.surfaceDistance(seg, s, n, p);
+        final String what = names[f] + " pose " + i + " (r " + cyl.radius + ", h " + cyl.halfHeight + ")";
+        if (mode == 2) {
+          coresOverlap++;
+          if (!(gap < 0f) && missed++ == 0) {
+            firstMissed = what + ": " + gap;
+          }
+          continue;
+        }
+        // the reference from the float positions actually used
+        final double moved = segment(d3(seg.a), d3(seg.b), core::distance, null);
+        (mode == 0 ? apart : touching).add(gap, moved - s.round - r, moved, what);
+      }
+      apart.verify(names[f] + " 1-5 mm apart", 3_000);
+      assertTrue(touching.pairs >= 3_000, names[f] + ": " + touching.pairs + " touching poses");
+      assertTrue(touching.worst <= MM, names[f] + " touching: worst error " + touching.worst + " m ("
+          + touching.worstCase + ")");
+      assertTrue(coresOverlap >= 3_000, names[f] + ": " + coresOverlap + " overlapping poses");
+      assertEquals(0, missed, names[f] + ": cores overlap but reported apart, first " + firstMissed);
+    }
   }
 
   // ---- criterion 3: QA's capsule and rotated box -------------------------------------------------------------
