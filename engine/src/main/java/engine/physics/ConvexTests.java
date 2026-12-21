@@ -533,7 +533,16 @@ final class ConvexTests {
         return true;
       }
       case 4 -> {
-        // faces opposite each vertex; the origin is outside a face if it is on the other side from that vertex
+        // faces opposite each vertex; the origin is outside a face if it is on the other side from that vertex. A
+        // vertex within rounding of its face's plane (a flat tetrahedron: a segment's two ends minus a box edge's two
+        // ends are always a parallelogram) has no reliable side, and noise could skip every face and report the cores
+        // overlapping. Such faces are always tested, which is exact while the origin is outside (the closest point is
+        // then on a face) (#88); an origin inside so flat a tetrahedron is at most that far off it.
+        float scale = 0f;
+        for (int i = 0; i < 4; i++) {
+          scale = Math.max(scale, sc.w[i].lengthSquared());
+        }
+        final float flat = 1e-5f * (float) Math.sqrt(scale);
         float best = Float.MAX_VALUE;
         int bestFace = -1;
         for (int f = 0; f < 4; f++) {
@@ -544,7 +553,7 @@ final class ConvexTests {
           final var nrm = sc.t1.set(sc.w[i1]).sub(p0).cross(sc.t2.set(sc.w[i2]).sub(p0));
           final float side = nrm.dot(sc.t2.set(sc.w[f]).sub(p0));
           final float origin = -nrm.dot(p0);
-          if (Math.abs(side) > 1e-12f && side * origin >= 0f) {
+          if (Math.abs(side) > flat * nrm.length() && side * origin >= 0f) {
             continue; // the origin is on the same side as the opposite vertex
           }
           triangleWeights(p0, sc.w[i1], sc.w[i2], sc);

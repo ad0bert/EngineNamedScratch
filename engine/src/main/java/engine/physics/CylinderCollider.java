@@ -58,14 +58,15 @@ public class CylinderCollider extends Collider {
       final float du = d.dot(this.u);
       final float h = this.h - this.round;
       dest.set(this.c).fma(du >= 0f ? h : -h, this.u);
-      // the radial part of d, without a temporary
-      final float rx = d.x - du * this.u.x;
-      final float ry = d.y - du * this.u.y;
-      final float rz = d.z - du * this.u.z;
-      final float len = (float) Math.sqrt(rx * rx + ry * ry + rz * rz);
-      if (len > 1e-9f) {
+      // the radial part of d in the frame across the axis: always perpendicular to the axis. Subtracting the axial
+      // part instead leaves rounding noise along the axis when d is nearly axial, which scaled up to the radius put
+      // the point off the cylinder (#88).
+      final float a = d.dot(this.e1);
+      final float b = d.dot(this.e2);
+      final float len = (float) Math.sqrt(a * a + b * b);
+      if (len > 1e-30f) {
         final float s = (this.r - this.round) / len;
-        dest.add(rx * s, ry * s, rz * s);
+        dest.fma(a * s, this.e1).fma(b * s, this.e2);
       }
     }
 
