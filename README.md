@@ -689,7 +689,8 @@ and movement, lag compensation and security, and `docs/design/networking.md` for
   moved since the last step), collision layers (`Collider.layer`, `setLayersCollide`, query filters by layer mask
   with `PhysicsSystem.solid(mask)`), `Camera.viewRay` for picking.
 - **Characters:** `CharacterController` walks a capsule by sweeping it (collide and slide, creases, step up ledges,
-  slope limit, ground snapping down slopes and steps, jumps with coyote time, ceilings), rides moving and turning
+  slope limit, ground snapping down slopes and steps, jumps with coyote time, ceilings, slides down slopes too steep
+  to stand on in the air at the same speed at any frame rate), rides moving and turning
   ground, pushes dynamic bodies by its mass, is pushed out of things that move into it, and is a collider other bodies
   rest on. `FirstPersonController` walks with it when the entity has one (pitch on a `head` child) and flies
   otherwise.
