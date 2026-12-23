@@ -47,6 +47,12 @@ public class CharacterController extends Component {
   // least upward part of a normal that counts as a steep slope below (sin 1 degree): a vertical wall's normal comes
   // back from a sweep with y of a few 1e-7 to 1e-6 from rounding and must not build up slide speed (#118)
   private static final float STEEP_MIN_UP = (float) Math.sin(Math.toRadians(1.0));
+  // rebuildSlide: a saved velocity less walk counts as a walk turned by an edge when (d . walk + |d|^2) is within this
+  // share of |walk|^2, and as no slide when it moves away from the slope faster than this factor times what the fall
+  // can explain, plus this many m/s (#118)
+  private static final float TURNED_WALK_TOLERANCE = 0.05f;
+  private static final float SLIDE_AWAY_FACTOR = 3f;
+  private static final float SLIDE_AWAY_TOLERANCE = 0.2f;
 
   /** Collision flags of the last step: touched the ground, a wall, a ceiling. */
   public static final int BELOW = 1;
@@ -144,14 +150,23 @@ public class CharacterController extends Component {
    * Puts the character back to a saved state: position, velocity, walking, on the ground or not. A pending jump is
    * dropped, and it does not ride its old ground at the next step (the ground is found again). In the air beside a slope
    * too steep to stand on (within about 0.1 m of it), the next step takes the speed it was sliding down that slope from
-   * the saved velocity less the saved walk velocity.
+   * the saved velocity less the saved walk velocity, unless that difference is only the walk turned by an edge or corner
+   * and moves away from the slope far faster than a slide down it could.
    *
    * <p>
-   * Known limitation: {@link State} does not hold the slide speed itself. Saved in the air away from a steep slope (more
-   * than about 0.1 m from it, for example after sliding off its end or steering away from it), the speed it carried
-   * from a slide is not restored, so a replay from that state can differ from the first run until the character lands:
-   * up to about 0.5 m within 0.2 s on a plain 60 degree slope when the walk input changes, up to about 0.8 m in
-   * cluttered scenes. Replays on the ground, or in the air with no slide speed, are not affected.
+   * Known limitation: {@link State} does not hold the slide speed itself, so a replay from a state saved in the air can
+   * differ from the first run until the character lands:
+   * <ul>
+   * <li>Saved away from a steep slope (more than about 0.1 m from it, for example after sliding off its end or steering
+   * away from it), the speed it carried from a slide is not restored: up to about 0.5 m within 0.2 s on a plain 60 degree
+   * slope when the walk input changes, up to about 0.8 m in cluttered scenes.</li>
+   * <li>Saved within about 0.1 m of a steep surface, including a wall only 1 to 5 degrees off vertical, where its edge or
+   * end turned the walk (leaving a steep slope over its side end, jumping along a slightly leaning wall past its end),
+   * the saved velocity less the walk can be taken for slide speed the first run did not have, or for the wrong slide
+   * speed: up to about 0.13 m within 0.2 s beside a wall 1 to 5 degrees off vertical, up to about 0.7 m at 30 Hz and
+   * 0.5 m at 60 and 144 Hz at the side end of a 50 to 75 degree slope.</li>
+   * </ul>
+   * A replay from a state saved on the ground is not affected.
    */
   public void restore(State state) {
     entity().transform().position().set(state.position);
@@ -622,7 +637,9 @@ public class CharacterController extends Component {
    * That is the slide's speed only beside a slope too steep to stand on, found by looking a little way against it; the
    * part of the saved walk that went into that slope was blocked, so it is given back. Anywhere else (a ceiling or a
    * wall turned the saved velocity, or it slid away from the slope) it starts from no slide speed (#118). A vertical
-   * wall is not a steep slope ({@link #steepUp}), even with the few 1e-7 of upward normal a sweep gives it.
+   * wall is not a steep slope ({@link #steepUp}), even with the few 1e-7 of upward normal a sweep gives it. Neither is
+   * a difference that is only the saved walk turned by an edge or corner (the end of a steep slope, a wall a few
+   * degrees off vertical) and moves away from the slope far faster than a slide down it could.
    */
   private void rebuildSlide(PhysicsSystem physics, Scene scene) {
     this.dir.set(this.slideVelocity).normalize().negate();
@@ -636,9 +653,23 @@ public class CharacterController extends Component {
       return;
     }
     this.wall.normalize();
+    // the saved walk with a part taken away along some surface's normal, and nothing else: velocity less walk is
+    // then minus that part, so (velocity - walk) . walk = -|velocity - walk|^2
+    final float removed = this.slideVelocity.dot(this.restoredWalk) + this.slideVelocity.lengthSquared();
+    final float walk2 = this.restoredWalk.lengthSquared();
+    final boolean walkTurned = walk2 > 1e-4f && Math.abs(removed) <= TURNED_WALK_TOLERANCE * walk2;
     final float walkInto = this.restoredWalk.dot(this.wall);
     if (walkInto < 0f) {
       this.slideVelocity.fma(walkInto, this.wall);
+    }
+    // sliding down this slope, the slide moves away from it at most as fast as the fall pushes it along the slope
+    // (fall speed * n.y / horizontal length of n); far more than that, while the difference is only a turned walk, came
+    // from an edge or corner that turned the walk (a slope's end, a wall a few degrees off vertical), not from a slide
+    final float away = this.slideVelocity.dot(this.wall);
+    final float slideAway = Math.max(0f, -this.velocity.y) * n.y / (float) Math.sqrt(n.x * n.x + n.z * n.z);
+    if (walkTurned && away > SLIDE_AWAY_FACTOR * slideAway + SLIDE_AWAY_TOLERANCE) {
+      this.slideVelocity.zero();
+      return;
     }
     this.steepNormal.set(n);
     this.slideWall.set(this.wall);

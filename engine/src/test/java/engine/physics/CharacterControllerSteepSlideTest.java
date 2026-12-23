@@ -441,4 +441,62 @@ class CharacterControllerSteepSlideTest {
       }
     }
   }
+
+  /**
+   * A box face tilted 88 degrees (a wall leaning back by 2 degrees) 0.02 m from the standing capsule, its face crossing
+   * y = 1.5 at x = 0.32 and ending at z = 5 (QA probe NVJump on #121).
+   */
+  private static World leaningWall() {
+    final float t = (float) Math.toRadians(88f);
+    final var wall = new Entity("wall");
+    wall.transform().position().set(0.32f + (float) Math.sin(t) * 0.5f, 1.5f - (float) Math.cos(t) * 0.5f, 0f);
+    wall.transform().setEulerDegrees(0f, 0f, 88f);
+    wall.add(new BoxCollider(3f, 0.5f, 5f));
+    return standing(wall);
+  }
+
+  /** Runs {@code steps} steps walking at (4, 4), into the leaning wall and along it, with a jump at step 7 (30 Hz). */
+  private static void walkAndJump(World w, int from, int to, Vector3f[] track) {
+    for (int step = from; step < to; step++) {
+      w.controller().walk(WALK, WALK);
+      if (step == 7) {
+        w.controller().jump(7f);
+      }
+      w.physics().update(w.scene(), 1f / 30f);
+      if (track != null) {
+        track[step] = new Vector3f(w.position());
+      }
+    }
+  }
+
+  /**
+   * Jumping along a wall a few degrees off vertical and past its end: restored in the air at the wall's corner, the
+   * replay follows the first run. The corner turns the walk there, and the saved velocity less the walk used to be
+   * taken for slide speed down the wall: the replay went 0.58 m off within 0.2 s at 30 Hz, where the first run had no
+   * slide speed at all. Restored at any other step it stays within 0.1 m (State does not hold the slide state, #124).
+   */
+  @Test
+  void restoreAtTheCornerOfALeaningWallDoesNotInventSlideSpeed() {
+    final int total = 45;
+    final int replay = 6; // 0.2 s
+    final var track = new Vector3f[total];
+    walkAndJump(leaningWall(), 0, total, track);
+    assertTrue(track[38].z > 5f - 0.3f && track[40].z > 5f + 0.3f, "does not pass the wall's end at step 39");
+    for (int save = 9; save + replay <= total; save++) {
+      final var w = leaningWall();
+      walkAndJump(w, 0, save, null);
+      assertFalse(w.controller().isGrounded(), "on the ground at step " + save);
+      final var saved = w.controller().save(new CharacterController.State());
+      walkAndJump(w, save, total, null);
+      w.controller().restore(saved);
+      float off = 0f;
+      for (int step = save; step < save + replay; step++) {
+        walkAndJump(w, step, step + 1, null);
+        off = Math.max(off, w.position().distance(track[step]));
+      }
+      final float limit = save == 39 ? 0.01f : 0.1f;
+      assertTrue(off <= limit, "saved at step " + save + ": replay " + off + " m off the first run (at most " + limit
+          + ")");
+    }
+  }
 }
