@@ -44,6 +44,9 @@ public class CharacterController extends Component {
   private static final Logger log = LoggerFactory.getLogger(CharacterController.class);
   private static final int MAX_SLIDES = 4;
   private static final int MAX_DEPENETRATION = 4;
+  // least upward part of a normal that counts as a steep slope below (sin 1 degree): a vertical wall's normal comes
+  // back from a sweep with y of a few 1e-7 to 1e-6 from rounding and must not build up slide speed (#118)
+  private static final float STEEP_MIN_UP = (float) Math.sin(Math.toRadians(1.0));
 
   /** Collision flags of the last step: touched the ground, a wall, a ceiling. */
   public static final int BELOW = 1;
@@ -140,8 +143,15 @@ public class CharacterController extends Component {
   /**
    * Puts the character back to a saved state: position, velocity, walking, on the ground or not. A pending jump is
    * dropped, and it does not ride its old ground at the next step (the ground is found again). In the air beside a slope
-   * too steep to stand on, the next step takes the speed it was sliding down that slope from the saved velocity less
-   * the saved walk velocity.
+   * too steep to stand on (within about 0.1 m of it), the next step takes the speed it was sliding down that slope from
+   * the saved velocity less the saved walk velocity.
+   *
+   * <p>
+   * Known limitation: {@link State} does not hold the slide speed itself. Saved in the air away from a steep slope (more
+   * than about 0.1 m from it, for example after sliding off its end or steering away from it), the speed it carried
+   * from a slide is not restored, so a replay from that state can differ from the first run until the character lands:
+   * up to about 0.5 m within 0.2 s on a plain 60 degree slope when the walk input changes, up to about 0.8 m in
+   * cluttered scenes. Replays on the ground, or in the air with no slide speed, are not affected.
    */
   public void restore(State state) {
     entity().transform().position().set(state.position);
@@ -262,6 +272,14 @@ public class CharacterController extends Component {
 
   private boolean walkable(Vector3f n) {
     return n.y >= (float) Math.cos(Math.toRadians(this.maxSlopeDegrees)) - 1e-4f;
+  }
+
+  /**
+   * Whether {@code n} is a slope too steep to stand on that still faces up (at least 1 degree from vertical), so that
+   * sliding down it builds up slide speed. Vertical walls, ceilings and overhangs are not.
+   */
+  private boolean steepUp(Vector3f n) {
+    return !walkable(n) && n.y > STEEP_MIN_UP;
   }
 
   /**
@@ -544,7 +562,7 @@ public class CharacterController extends Component {
         this.velocity.fma(-into, n); // stop moving into it (landing, hitting the head, walls)
       }
       if (this.airMove) {
-        final boolean steepBelow = !walkable(n) && n.y > 0f && this.wall.lengthSquared() > 1e-8f;
+        final boolean steepBelow = steepUp(n) && this.wall.lengthSquared() > 1e-8f;
         final float slideInto = this.slideU.dot(n);
         if (slideInto < 0f) {
           final float before = this.slideU.x * this.slideU.x + this.slideU.z * this.slideU.z;
@@ -603,7 +621,8 @@ public class CharacterController extends Component {
    * After {@link #restore} in the air: {@link #slideVelocity} holds the saved velocity less the saved walk velocity.
    * That is the slide's speed only beside a slope too steep to stand on, found by looking a little way against it; the
    * part of the saved walk that went into that slope was blocked, so it is given back. Anywhere else (a ceiling or a
-   * wall turned the saved velocity) it starts from no slide speed, as before (#118).
+   * wall turned the saved velocity, or it slid away from the slope) it starts from no slide speed (#118). A vertical
+   * wall is not a steep slope ({@link #steepUp}), even with the few 1e-7 of upward normal a sweep gives it.
    */
   private void rebuildSlide(PhysicsSystem physics, Scene scene) {
     this.dir.set(this.slideVelocity).normalize().negate();
@@ -612,7 +631,7 @@ public class CharacterController extends Component {
       return;
     }
     final var n = this.cast.bestNormal;
-    if (walkable(n) || n.y <= 0f || this.wall.set(n.x, 0f, n.z).lengthSquared() <= 1e-8f) {
+    if (!steepUp(n) || this.wall.set(n.x, 0f, n.z).lengthSquared() <= 1e-8f) {
       this.slideVelocity.zero();
       return;
     }
@@ -634,7 +653,7 @@ public class CharacterController extends Component {
       return false;
     }
     final var n = this.cast.bestNormal;
-    if (walkable(n) || n.y <= 0f || this.wall.set(n.x, 0f, n.z).lengthSquared() <= 1e-8f) {
+    if (!steepUp(n) || this.wall.set(n.x, 0f, n.z).lengthSquared() <= 1e-8f) {
       return false;
     }
     this.steepNormal.set(n);

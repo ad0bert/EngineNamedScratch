@@ -327,4 +327,118 @@ class CharacterControllerSteepSlideTest {
       }
     }
   }
+
+  /**
+   * A vertical box wall whose face is {@code gap} m from the standing capsule (on +x turned by {@code yaw} degrees about
+   * Y), from the floor to y = 1.9, and a roof turned 30 degrees above it (QA probe R2f on #121).
+   */
+  private static World alcove(float gap, float yaw) {
+    final float yr = (float) Math.toRadians(yaw);
+    final float cx = RADIUS + gap + 0.1f;
+    final var wall = new Entity("wall");
+    wall.transform().position().set(cx * (float) Math.cos(yr), 0.95f, -cx * (float) Math.sin(yr));
+    wall.transform().setEulerDegrees(0f, yaw, 0f);
+    wall.add(new BoxCollider(0.1f, 0.95f, 3f));
+    final var roof = new Entity("roof");
+    roof.transform().position().set(0f, 2.6f, 0f);
+    roof.transform().setEulerDegrees(0f, yaw, -30f);
+    roof.add(new BoxCollider(5f, 0.2f, 5f));
+    return standing(wall, roof);
+  }
+
+  /**
+   * A standing jump under a roof turned 30 degrees, beside a vertical wall 0.02 m away: the roof turns the jump towards
+   * the wall. Saved at any step in the air, restored after landing and replayed, it lands where the first run did. A
+   * vertical wall is not a steep slope below, though a sweep gives its normal a y of about 4e-7 from rounding; counting
+   * it as one turned the saved velocity into slide speed on restore, and the replay landed 0.23 m away at 144 Hz.
+   */
+  @Test
+  void restoreInTheAirBesideAVerticalWallReplaysTheSameLanding() {
+    for (final float yaw : new float[] { 0f, 90f }) {
+      for (final int hz : RATES) {
+        final String what = "wall turned " + yaw + " degrees, " + hz + " Hz";
+        final float dt = 1f / hz;
+        final var first = alcove(0.02f, yaw);
+        for (int step = 0; step < hz / 4; step++) {
+          first.physics().update(first.scene(), dt);
+        }
+        assertTrue(first.controller().jump(7f), what + ": jump refused");
+        int steps = 0;
+        boolean left = false;
+        while (steps < 3 * hz) {
+          first.physics().update(first.scene(), dt);
+          steps++;
+          if (!first.controller().isGrounded()) {
+            left = true;
+          } else if (left) {
+            break;
+          }
+        }
+        assertTrue(left && first.controller().isGrounded(), what + ": never landed");
+        final var landing = new Vector3f(first.position());
+        for (int save = 1; save < steps - 1; save++) {
+          final var w = alcove(0.02f, yaw);
+          for (int step = 0; step < hz / 4; step++) {
+            w.physics().update(w.scene(), dt);
+          }
+          w.controller().jump(7f);
+          for (int step = 0; step < save; step++) {
+            w.physics().update(w.scene(), dt);
+          }
+          final var saved = w.controller().save(new CharacterController.State());
+          for (int step = save; step < steps; step++) {
+            w.physics().update(w.scene(), dt);
+          }
+          w.controller().restore(saved);
+          for (int step = save; step < steps; step++) {
+            w.physics().update(w.scene(), dt);
+          }
+          for (int extra = 0; !w.controller().isGrounded() && extra < 3 * hz; extra++) {
+            w.physics().update(w.scene(), dt);
+          }
+          final var p = w.position();
+          final float off = (float) Math.hypot(p.x - landing.x, p.z - landing.z);
+          assertTrue(off <= 0.01f, what + ", saved at air step " + save + ": replay landed " + off + " m away");
+        }
+      }
+    }
+  }
+
+  /**
+   * Falling while walking into a plain vertical wall stays beside it without moving back and forth. While rounding
+   * made the wall count as a steep slope below, every few steps pulled the capsule back to {@code skinWidth} from it,
+   * a wobble of about 1 cm (#116 and now: it eases from 0.020 to 0.032 m off the wall over 1 s, never back).
+   */
+  @Test
+  void fallingWhileWalkingIntoAVerticalWallDoesNotWobble() {
+    for (final int hz : RATES) {
+      final var physics = new PhysicsSystem(new MessageService());
+      final var scene = new Scene();
+      final var wall = new Entity("wall");
+      wall.transform().position().set(0.55f, 10f, 0f); // face at x = 0.45, from y = 0 to 20
+      wall.add(new BoxCollider(0.1f, 10f, 5f));
+      scene.add(wall);
+      final var e = new Entity("character");
+      e.add(new CapsuleCollider(RADIUS, HALF));
+      final var c = e.add(new CharacterController());
+      e.transform().position().set(0f, 15f, 0f);
+      c.walk(WALK, 0f);
+      scene.add(e);
+      scene.flush();
+      final var w = new World(physics, scene, e, c);
+      final float dt = 1f / hz;
+      final float againstWall = 0.45f - RADIUS - c.skinWidth;
+      float last = Float.NaN;
+      for (int step = 1; step <= hz; step++) {
+        physics.update(scene, dt);
+        final float x = w.position().x;
+        final String what = hz + " Hz, step " + step;
+        if (step > hz / 4) {
+          assertTrue(x >= againstWall - 1e-3f && x <= againstWall + 0.015f, what + ": at x = " + x + " beside the wall");
+          assertTrue(x >= last - 1e-4f, what + ": moved back from x = " + last + " to " + x);
+        }
+        last = x;
+      }
+    }
+  }
 }

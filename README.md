@@ -876,7 +876,9 @@ or `engine.audio().play(clip, position)` for one-shots. Animation: `entity.add(n
   body, so a fast box can still clip a corner, and it stops the body at the first hit instead of solving the rest of
   the step. A `CharacterController` stays upright (it turns only about Y), takes the ground's motion at the point it
   stands on but not its turn, and is seen by bodies as a static collider moved by code, so it pushes them only
-  through `mass`, while bodies that run into it meet an immovable wall.
+  through `mass`, while bodies that run into it meet an immovable wall. Its `restore(State)` does not bring back the
+  speed a steep-slope slide carried once the character is in the air away from the slope, so a replay (prediction)
+  can be off until it lands: up to about 0.5 m within 0.2 s on a plain slope, up to about 0.8 m in cluttered scenes.
 - Heightfield colliders: a `HeightfieldCollider` has no holes, no per-cell materials and no changing of heights after
   it is made, is not saved in scene files, belongs on static entities (not on moving rigidbodies) and never collides
   with a mesh or another heightfield.
