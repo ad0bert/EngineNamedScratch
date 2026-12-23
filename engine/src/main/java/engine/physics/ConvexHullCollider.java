@@ -31,11 +31,21 @@ public class ConvexHullCollider extends Collider {
   private final Vector3f tmp = new Vector3f();
   private final Shape shape;
 
-  /** @param points xyz per point; the hull keeps at most {@link #DEFAULT_MAX_VERTICES} of them */
+  /**
+   * @param points xyz per point; the hull keeps at most {@link #DEFAULT_MAX_VERTICES} of them
+   * @throws IllegalArgumentException if there are fewer than 4 points, or the points are all in one place, on a line,
+   *         or (nearly) flat so that their hull encloses no usable volume; use a thin {@link BoxCollider} for a plank
+   *         or sliver, or a {@link MeshCollider} for a static surface
+   */
   public ConvexHullCollider(float[] points) {
     this(points, DEFAULT_MAX_VERTICES);
   }
 
+  /**
+   * @param points xyz per point
+   * @param maxVertices the most points the hull keeps (at least 4)
+   * @throws IllegalArgumentException as {@link #ConvexHullCollider(float[])}, or if {@code maxVertices} is below 4
+   */
   public ConvexHullCollider(float[] points, int maxVertices) {
     this.hull = HullBuilder.build(points, maxVertices);
     this.shape = new Shape(this.hull);
@@ -81,10 +91,11 @@ public class ConvexHullCollider extends Collider {
         }
       }
     }
-    this.localVolume = (float) volume;
     for (int r = 0; r < 3; r++) {
       centroid[r] /= volume;
     }
+    checkSolid(p, vn, volume, ox + centroid[0], oy + centroid[1], oz + centroid[2], second);
+    this.localVolume = (float) volume;
     for (int r = 0; r < 3; r++) {
       for (int s = 0; s < 3; s++) {
         this.localCovariance.set(s, r, (float) (second[r * 3 + s] - volume * centroid[r] * centroid[s]));
@@ -93,11 +104,16 @@ public class ConvexHullCollider extends Collider {
     this.localCentroid.set((float) (ox + centroid[0]), (float) (oy + centroid[1]), (float) (oz + centroid[2]));
   }
 
-  /** The hull of a mesh's vertex positions. */
+  /**
+   * The hull of a mesh's vertex positions.
+   *
+   * @throws IllegalArgumentException as {@link #ConvexHullCollider(float[])}
+   */
   public ConvexHullCollider(MeshData data) {
     this(data, DEFAULT_MAX_VERTICES);
   }
 
+  /** @throws IllegalArgumentException as {@link #ConvexHullCollider(float[], int)} */
   public ConvexHullCollider(MeshData data, int maxVertices) {
     this(positions(data), maxVertices);
   }
@@ -109,6 +125,37 @@ public class ConvexHullCollider extends Collider {
       System.arraycopy(data.vertices(), v * MeshData.FLOATS_PER_VERTEX, p, v * 3, 3);
     }
     return p;
+  }
+
+  /**
+   * Rejects a hull that is not a solid: points that are nearly flat can pass the builder's flatness test and still
+   * come out as a hull without volume (for example two coincident faces), whose centre of mass would be NaN.
+   */
+  private void checkSolid(float[] p, int vn, double volume, double cx, double cy, double cz, double[] second) {
+    boolean solid = this.hull.faceCount() >= 4 && vn >= 4 && Double.isFinite(volume) && volume > 0;
+    if (solid) {
+      // the centre of mass of a solid lies inside the bounding box of its vertices
+      final double[] min = { Double.MAX_VALUE, Double.MAX_VALUE, Double.MAX_VALUE };
+      final double[] max = { -Double.MAX_VALUE, -Double.MAX_VALUE, -Double.MAX_VALUE };
+      for (int i = 0; i < vn; i++) {
+        for (int k = 0; k < 3; k++) {
+          min[k] = Math.min(min[k], p[i * 3 + k]);
+          max[k] = Math.max(max[k], p[i * 3 + k]);
+        }
+      }
+      final double[] c = { cx, cy, cz };
+      for (int k = 0; k < 3; k++) {
+        final double slack = 1e-6 * (max[k] - min[k]);
+        solid &= Double.isFinite(c[k]) && c[k] >= min[k] - slack && c[k] <= max[k] + slack;
+      }
+      for (final double s : second) {
+        solid &= Double.isFinite(s);
+      }
+    }
+    if (!solid) {
+      throw new IllegalArgumentException("the points of a convex hull are (nearly) flat and enclose no volume;"
+          + " use a thin BoxCollider for a plank or sliver, or a MeshCollider for a static surface");
+    }
   }
 
   private static void load(float[] p, int i, double ox, double oy, double oz, double[] dest) {
