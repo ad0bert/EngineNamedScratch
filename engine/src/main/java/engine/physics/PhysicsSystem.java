@@ -40,6 +40,15 @@ import lombok.Getter;
  * or after colliders were added or removed, they fall back to testing every collider.
  *
  * <p>
+ * Far from the origin: the broadphase grid covers 4,194,304 cells on each side of the origin per axis, where a cell
+ * is at least 0.5 m (about 2.2 times the average bounding radius of the dynamic bodies), so at least 2,097,152 m
+ * (about 2.1e6 m). A collider whose bounds reach beyond that, also one at an infinite position, is handled like a
+ * collider larger than a cell: it is still simulated, it still collides with every other collider and queries still
+ * find it, but each step tests it against every collider, so many such colliders make the step slow. Nothing throws,
+ * and bodies near the origin move exactly as without it. Float precision that far out is coarse (about 0.25 m at
+ * 2e6 m), so contacts there are rough; keep a game's play area well inside that range.
+ *
+ * <p>
  * A step does not allocate once it has warmed up: collider shapes are cached and refreshed in place, narrowphase tests
  * fill a reused contact, pairs are pooled and the pair bookkeeping uses primitive hash tables.
  */

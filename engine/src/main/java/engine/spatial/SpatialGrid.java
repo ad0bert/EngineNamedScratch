@@ -12,6 +12,12 @@ import lombok.Getter;
  * culling static render geometry (persistent, updated incrementally).
  *
  * <p>
+ * The grid covers cell coordinates from -{@code 2^22} to {@code 2^22} (4,194,304 cells, so 4,194,304 &times;
+ * {@link #cellSize()} world units) on each axis. A sphere whose bounding box reaches beyond that (including infinite
+ * coordinates) also goes to the large list, so any finite or infinite input is accepted and the cell loops stay
+ * small. A NaN coordinate counts as cell 0.
+ *
+ * <p>
  * Cells live in a primitive-keyed hash map and cell lists and per-id bookkeeping arrays are recycled, so rebuilding the
  * grid every step ({@link #clear()} followed by inserts) allocates nothing once it has warmed up.
  */
@@ -168,7 +174,7 @@ public final class SpatialGrid {
   @Getter private final float cellSize;
   private final CellMap cells = new CellMap();
   private final List<IntList> pool = new ArrayList<>();
-  /** Ids of spheres too large for the grid; callers must test them against everything. */
+  /** Ids of spheres too large for the grid or beyond its range; callers must test them against everything. */
   @Getter private final IntList large = new IntList();
   // per id: the cell keys it is registered in (arrays are reused) and whether it went to the large list
   private long[][] memberKeys = new long[16][];
@@ -187,7 +193,10 @@ public final class SpatialGrid {
   }
 
 
-  /** Registers (or re-registers) {@code id}. */
+  /**
+   * Registers (or re-registers) {@code id}. Goes to the {@link #large()} list instead of the cells when the radius is
+   * larger than a cell or the sphere's box reaches beyond the grid's range (see the class comment).
+   */
   public void insert(int id, float x, float y, float z, float radius) {
     remove(id);
     if (id >= this.memberKeys.length) {
@@ -208,6 +217,12 @@ public final class SpatialGrid {
     final int y1 = cell(y + radius);
     final int z0 = cell(z - radius);
     final int z1 = cell(z + radius);
+    // the float to int cast saturates, so this also catches infinities; keeps the loops below short and in range
+    if (x0 < -MAX_CELL || y0 < -MAX_CELL || z0 < -MAX_CELL || x1 > MAX_CELL || y1 > MAX_CELL || z1 > MAX_CELL) {
+      this.large.add(id);
+      this.isLarge[id] = true;
+      return;
+    }
     this.boundsMin[0] = Math.min(this.boundsMin[0], x0);
     this.boundsMin[1] = Math.min(this.boundsMin[1], y0);
     this.boundsMin[2] = Math.min(this.boundsMin[2], z0);
@@ -357,6 +372,11 @@ public final class SpatialGrid {
     return (int) Math.floor(v / this.cellSize);
   }
 
+  /**
+   * Largest cell coordinate (by magnitude) kept in the cells; farther spheres go to the large list. At this distance
+   * a float still resolves half a cell. Keys keep 21 bits per axis, so cells 2^21 apart share a list as before.
+   */
+  private static final int MAX_CELL = 1 << 22;
   private static final long MASK = 0x1FFFFFL; // 21 bits per axis
   private static final int BIAS = 1 << 20;
 
