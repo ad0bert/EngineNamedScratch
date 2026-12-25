@@ -1,5 +1,8 @@
 package engine.physics;
 
+import java.util.HashSet;
+import java.util.Set;
+
 import org.joml.Matrix3f;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
@@ -11,6 +14,15 @@ import engine.render.MeshData;
  * It suits dynamic bodies: its volume, centre of mass and inertia are those of the solid hull. The hull is built once
  * (quickhull) and keeps at most {@code maxVertices} points, the ones that matter most for its shape; contacts cost
  * time in proportion to that count. Follows the entity's rotation and scale (also non-uniform scale).
+ * <p>
+ * Every hull it accepts is a closed solid: its faces meet edge to edge, every input point lies inside it or within
+ * about {@code 2e-5} of the point set's size outside it (unless {@code maxVertices} cut it short), and its volume is
+ * positive with a valid inertia tensor, also for thin sets such as a scanned plank. Points that do not enclose a
+ * volume are rejected with an {@link IllegalArgumentException}: fewer than 4 points, all in one place, on a line, or
+ * flat, which means thinner than about {@code 1e-5} of their size (the largest distance between their extreme points
+ * along the axes; a 1 mm sheet may be about 100 m across). Use a thin {@link BoxCollider} for those. On hulls only a
+ * few times thicker than that, the merged collision faces only approximate the solid (they may lean by up to that
+ * tolerance); the mass properties stay those of the exact hull.
  */
 public class ConvexHullCollider extends Collider {
   public static final int DEFAULT_MAX_VERTICES = 64;
@@ -31,16 +43,28 @@ public class ConvexHullCollider extends Collider {
   private final Vector3f tmp = new Vector3f();
   private final Shape shape;
 
-  /** @param points xyz per point; the hull keeps at most {@link #DEFAULT_MAX_VERTICES} of them */
+  /**
+   * @param points xyz per point; the hull keeps at most {@link #DEFAULT_MAX_VERTICES} of them
+   * @throws IllegalArgumentException if there are fewer than 4 points, or the points are all in one place, on a line,
+   *         or flat so that their hull encloses no volume; use a thin {@link BoxCollider} for a sheet or sliver, or a
+   *         {@link MeshCollider} for a static surface
+   */
   public ConvexHullCollider(float[] points) {
     this(points, DEFAULT_MAX_VERTICES);
   }
 
+  /**
+   * The convex hull of the points, simplified to at most {@code maxVertices} of them (the ones farthest out first).
+   *
+   * @param points xyz per point
+   * @param maxVertices the most points the hull keeps (at least 4)
+   * @throws IllegalArgumentException as {@link #ConvexHullCollider(float[])}, or if {@code maxVertices} is below 4
+   */
   public ConvexHullCollider(float[] points, int maxVertices) {
     this.hull = HullBuilder.build(points, maxVertices);
     this.shape = new Shape(this.hull);
     final float[] p = this.hull.vertices();
-    // a fan of tetrahedra from the vertices' mean to each face triangle
+    // a fan of tetrahedra from the vertices' mean to each triangle of the exact hull
     double ox = 0;
     double oy = 0;
     double oz = 0;
@@ -59,45 +83,53 @@ public class ConvexHullCollider extends Collider {
     final double[] a = new double[3];
     final double[] b = new double[3];
     final double[] c = new double[3];
-    for (int f = 0; f < this.hull.faceCount(); f++) {
-      final int start = this.hull.faceStart()[f];
-      final int end = this.hull.faceStart()[f + 1];
-      final int i0 = this.hull.faceIndices()[start];
-      for (int k = start + 1; k + 1 < end; k++) {
-        load(p, i0, ox, oy, oz, a);
-        load(p, this.hull.faceIndices()[k], ox, oy, oz, b);
-        load(p, this.hull.faceIndices()[k + 1], ox, oy, oz, c);
-        final double v = (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
-            + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.0;
-        volume += v;
-        for (int r = 0; r < 3; r++) {
-          final double sr = a[r] + b[r] + c[r];
-          centroid[r] += v * sr / 4.0;
-          for (int s = 0; s < 3; s++) {
-            final double ss = a[s] + b[s] + c[s];
-            // integral of x x^T over a tetrahedron with one corner at the origin
-            second[r * 3 + s] += v / 20.0 * (a[r] * a[s] + b[r] * b[s] + c[r] * c[s] + sr * ss);
-          }
+    final float[] t = this.hull.triangles();
+    for (int i = 0; i < t.length; i += 9) {
+      load(t, i, ox, oy, oz, a);
+      load(t, i + 3, ox, oy, oz, b);
+      load(t, i + 6, ox, oy, oz, c);
+      final double v = (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+          + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.0;
+      volume += v;
+      for (int r = 0; r < 3; r++) {
+        final double sr = a[r] + b[r] + c[r];
+        centroid[r] += v * sr / 4.0;
+        for (int s = 0; s < 3; s++) {
+          final double ss = a[s] + b[s] + c[s];
+          // integral of x x^T over a tetrahedron with one corner at the origin
+          second[r * 3 + s] += v / 20.0 * (a[r] * a[s] + b[r] * b[s] + c[r] * c[s] + sr * ss);
         }
       }
     }
-    this.localVolume = (float) volume;
     for (int r = 0; r < 3; r++) {
       centroid[r] /= volume;
     }
+    final double[] covariance = new double[9];
     for (int r = 0; r < 3; r++) {
       for (int s = 0; s < 3; s++) {
-        this.localCovariance.set(s, r, (float) (second[r * 3 + s] - volume * centroid[r] * centroid[s]));
+        covariance[r * 3 + s] = second[r * 3 + s] - volume * centroid[r] * centroid[s];
+      }
+    }
+    checkSolid(p, vn, volume, ox + centroid[0], oy + centroid[1], oz + centroid[2], covariance);
+    this.localVolume = (float) volume;
+    for (int r = 0; r < 3; r++) {
+      for (int s = 0; s < 3; s++) {
+        this.localCovariance.set(s, r, (float) covariance[r * 3 + s]);
       }
     }
     this.localCentroid.set((float) (ox + centroid[0]), (float) (oy + centroid[1]), (float) (oz + centroid[2]));
   }
 
-  /** The hull of a mesh's vertex positions. */
+  /**
+   * The hull of a mesh's vertex positions.
+   *
+   * @throws IllegalArgumentException as {@link #ConvexHullCollider(float[])}
+   */
   public ConvexHullCollider(MeshData data) {
     this(data, DEFAULT_MAX_VERTICES);
   }
 
+  /** @throws IllegalArgumentException as {@link #ConvexHullCollider(float[], int)} */
   public ConvexHullCollider(MeshData data, int maxVertices) {
     this(positions(data), maxVertices);
   }
@@ -111,10 +143,70 @@ public class ConvexHullCollider extends Collider {
     return p;
   }
 
+  /**
+   * Rejects a hull that is not a solid: points that are nearly flat can pass the builder's flatness test and still
+   * give a hull without volume, whose centre of mass would be NaN. Also a safety net behind the builder: the faces
+   * must close up (every edge shared by exactly two faces, V - E + F = 2) and the covariance must be positive
+   * definite, so that the inertia is that of a real solid. Thin but real solids pass.
+   */
+  private void checkSolid(float[] p, int vn, double volume, double cx, double cy, double cz, double[] covariance) {
+    boolean solid = this.hull.faceCount() >= 4 && vn >= 4 && Double.isFinite(volume) && volume > 0 && closed();
+    if (solid) {
+      // the centre of mass of a solid lies inside the bounding box of its vertices
+      final double[] min = { Double.MAX_VALUE, Double.MAX_VALUE, Double.MAX_VALUE };
+      final double[] max = { -Double.MAX_VALUE, -Double.MAX_VALUE, -Double.MAX_VALUE };
+      for (int i = 0; i < vn; i++) {
+        for (int k = 0; k < 3; k++) {
+          min[k] = Math.min(min[k], p[i * 3 + k]);
+          max[k] = Math.max(max[k], p[i * 3 + k]);
+        }
+      }
+      final double[] c = { cx, cy, cz };
+      for (int k = 0; k < 3; k++) {
+        final double slack = 1e-6 * (max[k] - min[k]);
+        solid &= Double.isFinite(c[k]) && c[k] >= min[k] - slack && c[k] <= max[k] + slack;
+      }
+      for (final double s : covariance) {
+        solid &= Double.isFinite(s);
+      }
+      // Sylvester's criterion: the leading minors of a positive definite matrix are positive
+      final double[] m = covariance;
+      solid &= m[0] > 0 && m[0] * m[4] - m[1] * m[3] > 0 && m[0] * (m[4] * m[8] - m[5] * m[7])
+          - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]) > 0;
+    }
+    if (!solid) {
+      throw new IllegalArgumentException("the points of a convex hull are (nearly) flat and enclose no volume;"
+          + " use a thin BoxCollider for a plank or sliver, or a MeshCollider for a static surface");
+    }
+  }
+
+  /** Whether every edge of the faces is shared by exactly two of them, in opposite directions, and V - E + F = 2. */
+  private boolean closed() {
+    final int[] start = this.hull.faceStart();
+    final int[] indices = this.hull.faceIndices();
+    final Set<Long> edges = new HashSet<>();
+    for (int f = 0; f < this.hull.faceCount(); f++) {
+      for (int k = start[f]; k < start[f + 1]; k++) {
+        final int a = indices[k];
+        final int b = indices[k + 1 < start[f + 1] ? k + 1 : start[f]];
+        if (!edges.add((long) a << 32 | b & 0xffffffffL)) {
+          return false;
+        }
+      }
+    }
+    for (final long e : edges) {
+      if (!edges.contains(e << 32 | e >>> 32)) {
+        return false;
+      }
+    }
+    return this.hull.vertexCount() - edges.size() / 2 + this.hull.faceCount() == 2;
+  }
+
+  /** The point at {@code p[i..i+2]} relative to the origin o. */
   private static void load(float[] p, int i, double ox, double oy, double oz, double[] dest) {
-    dest[0] = p[i * 3] - ox;
-    dest[1] = p[i * 3 + 1] - oy;
-    dest[2] = p[i * 3 + 2] - oz;
+    dest[0] = p[i] - ox;
+    dest[1] = p[i + 1] - oy;
+    dest[2] = p[i + 2] - oz;
   }
 
   public int vertexCount() {
