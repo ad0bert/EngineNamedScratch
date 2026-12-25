@@ -157,16 +157,23 @@ public class CharacterController extends Component {
    * Known limitation: {@link State} does not hold the slide speed itself, so a replay from a state saved in the air can
    * differ from the first run until the character lands:
    * <ul>
-   * <li>Saved away from a steep slope (more than about 0.1 m from it, for example after sliding off its end or steering
-   * away from it), the speed it carried from a slide is not restored: up to about 0.5 m within 0.2 s on a plain 60 degree
-   * slope when the walk input changes, up to about 0.8 m in cluttered scenes.</li>
-   * <li>Saved within about 0.1 m of a steep surface, including a wall only 1 to 5 degrees off vertical, where its edge or
-   * end turned the walk (leaving a steep slope over its side end, jumping along a slightly leaning wall past its end),
-   * the saved velocity less the walk can be taken for slide speed the first run did not have, or for the wrong slide
-   * speed: up to about 0.13 m within 0.2 s beside a wall 1 to 5 degrees off vertical, up to about 0.7 m at 30 Hz and
-   * 0.5 m at 60 and 144 Hz at the side end of a 50 to 75 degree slope.</li>
+   * <li>Saved in the air after a slide, away from the steep slope (more than about 0.1 m from it, for example after
+   * sliding off its end or steering away from it), the slide speed is lost, with or without walk input. The replay
+   * drifts by roughly the lost horizontal slide speed times the time since the save, so the error grows with how long
+   * and fast the character slid. Measured 0.2 s after the save (worst of 30, 60 and 144 Hz): with no input, after
+   * sliding off the end of a plain 60 degree slope, about 0.68 m (3 m long slope), 0.93 m (6 m), 1.27 m (10 m) and
+   * 1.61 m (16 m); up to 1.09 m in a cluttered scene (a wedge between a steep slope and a roof). Holding the slide
+   * speed in {@link State} is planned in issue #124.</li>
+   * <li>Saved within about 0.1 m of a steep surface where its edge or end turned the walk (leaving a steep slope over
+   * its side end, jumping along a slightly leaning wall past its end), the saved velocity less the walk can be taken
+   * for slide speed the first run did not have, or for the wrong slide speed. Within 0.2 s: up to about 0.13 m beside
+   * an 85 to 88.9 degree face (a wall 1 to 5 degrees off vertical); up to about 0.38 m at 30 Hz at a 76 to 84 degree
+   * face (0.31 m when jumping beside a 78 degree face at 60 Hz); up to about 0.7 m at 30 Hz and 0.5 m at 60 and 144 Hz
+   * at the side end of a 50 to 75 degree slope.</li>
+   * <li>If game code sets {@code velocity.y} upward during a slide, a replay can be off by a little more (up to about
+   * 0.027 m measured).</li>
    * </ul>
-   * A replay from a state saved on the ground is not affected.
+   * A state saved on the ground replays exactly.
    */
   public void restore(State state) {
     entity().transform().position().set(state.position);

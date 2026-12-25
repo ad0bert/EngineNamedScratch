@@ -877,12 +877,18 @@ or `engine.audio().play(clip, position)` for one-shots. Animation: `entity.add(n
   the step. A `CharacterController` stays upright (it turns only about Y), takes the ground's motion at the point it
   stands on but not its turn, and is seen by bodies as a static collider moved by code, so it pushes them only
   through `mass`, while bodies that run into it meet an immovable wall. Its `restore(State)` in the air does not hold
-  the steep-slope slide speed, so a replay (prediction) from a state saved in the air can be off until it lands: away
-  from the slope it loses the slide speed (up to about 0.5 m within 0.2 s on a plain slope, up to about 0.8 m in
-  cluttered scenes); within about 0.1 m of a steep surface whose edge or end turned the walk (the side end of a steep
-  slope, the end of a wall 1 to 5 degrees off vertical) it can take the turned walk for slide speed the first run did
-  not have (up to about 0.13 m beside such a wall, up to about 0.7 m at 30 Hz and 0.5 m at 60 and 144 Hz at the side
-  end of a 50 to 75 degree slope). A state saved on the ground is not affected.
+  the steep-slope slide speed, so a replay (prediction) from a state saved in the air can be off until it lands. Saved
+  away from the slope after a slide (for example after sliding off its end), it loses the slide speed, with or without
+  walk input: the replay drifts by roughly the lost horizontal slide speed times the time since the save, so the error
+  grows with how long and fast it slid (0.2 s after the save, worst of 30, 60 and 144 Hz: with no input, after sliding
+  off a plain 60 degree slope 3 / 6 / 10 / 16 m long, about 0.68 / 0.93 / 1.27 / 1.61 m; up to 1.09 m in a
+  slope-roof wedge). Holding the slide speed in
+  `State` is planned in #124. Within about 0.1 m of a steep surface whose edge or end turned the walk (the side end of
+  a steep slope, the end of a slightly leaning wall) it can take the turned walk for slide speed the first run did not
+  have (within 0.2 s up to about 0.13 m beside an 85 to 88.9 degree face, up to about 0.38 m at 30 Hz at a 76 to 84
+  degree face, up to about 0.7 m at 30 Hz and 0.5 m at 60 and 144 Hz at the side end of a 50 to 75 degree slope).
+  Game code that sets `velocity.y` upward during a slide can add up to about 0.027 m. A state saved on the ground
+  replays exactly.
 - Heightfield colliders: a `HeightfieldCollider` has no holes, no per-cell materials and no changing of heights after
   it is made, is not saved in scene files, belongs on static entities (not on moving rigidbodies) and never collides
   with a mesh or another heightfield.
