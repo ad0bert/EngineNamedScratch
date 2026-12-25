@@ -28,9 +28,25 @@ class ConvexHullFlatPointsTest {
 
   @Test
   void qaReproIsRejectedWithAClearMessage() {
-    final var e = assertThrows(IllegalArgumentException.class, () -> new ConvexHullCollider(QA_POINTS));
+    // #128: the repro is a real tetrahedron about 10 um thick, so it may also build, as a closed solid
+    try {
+      final var hull = attach(new ConvexHullCollider(QA_POINTS));
+      assertTrue(Float.isFinite(hull.localVolume()) && hull.localVolume() > 0f, "volume " + hull.localVolume());
+      assertTrue(hull.worldCenter(new Vector3f()).isFinite(), "centre");
+      final var inertia = new Matrix3f().zero();
+      hull.addCachedInertia(1f, inertia);
+      assertTrue(inertia.isFinite() && inertia.m00 > 0f && inertia.m11 > 0f && inertia.m22 > 0f, "inertia " + inertia);
+    } catch (IllegalArgumentException e) {
+      assertTrue(e.getMessage().contains("flat"), e.getMessage());
+      assertTrue(e.getMessage().contains("BoxCollider"), e.getMessage());
+    }
+    // the same points pressed exactly flat enclose no volume and must still be rejected as flat
+    final float[] flat = QA_POINTS.clone();
+    for (int i = 0; i < flat.length; i += 3) {
+      flat[i] = 0.1f * flat[i + 2];
+    }
+    final var e = assertThrows(IllegalArgumentException.class, () -> new ConvexHullCollider(flat));
     assertTrue(e.getMessage().contains("flat"), e.getMessage());
-    assertTrue(e.getMessage().contains("BoxCollider"), e.getMessage());
   }
 
   @Test

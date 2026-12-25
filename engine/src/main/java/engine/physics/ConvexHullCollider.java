@@ -18,17 +18,14 @@ import engine.render.MeshData;
  * Every hull it accepts is a closed solid: its faces meet edge to edge, every input point lies inside it or within
  * about {@code 2e-5} of the point set's size outside it (unless {@code maxVertices} cut it short), and its volume is
  * positive with a valid inertia tensor, also for thin sets such as a scanned plank. Points that do not enclose a
- * usable volume are rejected with an {@link IllegalArgumentException}: fewer than 4 points, all in one place, on a
- * line, or (nearly) flat, which means thinner than {@code 7e-5} of their size (the diagonal of their bounding box; a
- * 1 mm plank may be up to about 14 m long). Use a thin {@link BoxCollider} for those.
+ * volume are rejected with an {@link IllegalArgumentException}: fewer than 4 points, all in one place, on a line, or
+ * flat, which means thinner than about {@code 1e-5} of their size (the largest distance between their extreme points
+ * along the axes; a 1 mm sheet may be about 100 m across). Use a thin {@link BoxCollider} for those. On hulls only a
+ * few times thicker than that, the merged collision faces only approximate the solid (they may lean by up to that
+ * tolerance); the mass properties stay those of the exact hull.
  */
 public class ConvexHullCollider extends Collider {
   public static final int DEFAULT_MAX_VERTICES = 64;
-  /**
-   * Point sets thinner than this times their size (the diagonal of their bounding box) are rejected as (nearly) flat:
-   * a 1 mm plank may be up to about 14 m long.
-   */
-  private static final double MIN_THICKNESS = 7e-5;
 
   private final HullBuilder.Hull hull;
   private final float localVolume;
@@ -49,8 +46,8 @@ public class ConvexHullCollider extends Collider {
   /**
    * @param points xyz per point; the hull keeps at most {@link #DEFAULT_MAX_VERTICES} of them
    * @throws IllegalArgumentException if there are fewer than 4 points, or the points are all in one place, on a line,
-   *         or (nearly) flat so that their hull encloses no usable volume; use a thin {@link BoxCollider} for a plank
-   *         or sliver, or a {@link MeshCollider} for a static surface
+   *         or flat so that their hull encloses no volume; use a thin {@link BoxCollider} for a sheet or sliver, or a
+   *         {@link MeshCollider} for a static surface
    */
   public ConvexHullCollider(float[] points) {
     this(points, DEFAULT_MAX_VERTICES);
@@ -147,11 +144,10 @@ public class ConvexHullCollider extends Collider {
   }
 
   /**
-   * Rejects a hull that is not a usable solid: points that are nearly flat can pass the builder's flatness test and
-   * still give a hull without volume, whose centre of mass would be NaN, or one thinner than {@link #MIN_THICKNESS}
-   * of its size. Also a safety net behind the builder: the
-   * faces must close up (every edge shared by exactly two faces, V - E + F = 2) and the covariance must be positive
-   * definite, so that the inertia is that of a real solid.
+   * Rejects a hull that is not a solid: points that are nearly flat can pass the builder's flatness test and still
+   * give a hull without volume, whose centre of mass would be NaN. Also a safety net behind the builder: the faces
+   * must close up (every edge shared by exactly two faces, V - E + F = 2) and the covariance must be positive
+   * definite, so that the inertia is that of a real solid. Thin but real solids pass.
    */
   private void checkSolid(float[] p, int vn, double volume, double cx, double cy, double cz, double[] covariance) {
     boolean solid = this.hull.faceCount() >= 4 && vn >= 4 && Double.isFinite(volume) && volume > 0 && closed();
@@ -173,9 +169,6 @@ public class ConvexHullCollider extends Collider {
       for (final double s : covariance) {
         solid &= Double.isFinite(s);
       }
-      final double size = Math.sqrt((max[0] - min[0]) * (max[0] - min[0]) + (max[1] - min[1]) * (max[1] - min[1])
-          + (max[2] - min[2]) * (max[2] - min[2]));
-      solid &= thickness(p, vn) >= MIN_THICKNESS * size;
       // Sylvester's criterion: the leading minors of a positive definite matrix are positive
       final double[] m = covariance;
       solid &= m[0] > 0 && m[0] * m[4] - m[1] * m[3] > 0 && m[0] * (m[4] * m[8] - m[5] * m[7])
@@ -185,26 +178,6 @@ public class ConvexHullCollider extends Collider {
       throw new IllegalArgumentException("the points of a convex hull are (nearly) flat and enclose no volume;"
           + " use a thin BoxCollider for a plank or sliver, or a MeshCollider for a static surface");
     }
-  }
-
-  /**
-   * How thin the hull is: over all faces, the smallest depth of the hull behind the face's plane (for a plank, its
-   * thickness).
-   */
-  private double thickness(float[] p, int vn) {
-    final float[] n = this.hull.normals();
-    double thinnest = Double.MAX_VALUE;
-    for (int f = 0; f < this.hull.faceCount(); f++) {
-      final int i0 = this.hull.faceIndices()[this.hull.faceStart()[f]];
-      double depth = 0;
-      for (int i = 0; i < vn; i++) {
-        depth = Math.max(depth, n[f * 3] * ((double) p[i0 * 3] - p[i * 3])
-            + n[f * 3 + 1] * ((double) p[i0 * 3 + 1] - p[i * 3 + 1])
-            + n[f * 3 + 2] * ((double) p[i0 * 3 + 2] - p[i * 3 + 2]));
-      }
-      thinnest = Math.min(thinnest, depth);
-    }
-    return thinnest;
   }
 
   /** Whether every edge of the faces is shared by exactly two of them, in opposite directions, and V - E + F = 2. */
