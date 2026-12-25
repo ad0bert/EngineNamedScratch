@@ -40,6 +40,17 @@ import lombok.Getter;
  * or after colliders were added or removed, they fall back to testing every collider.
  *
  * <p>
+ * Far from the origin: the broadphase grid keeps colliders in its cells up to 4,194,304 cells on each side of the
+ * origin per axis, where a cell is at least 0.5 m (about 2.2 times the average bounding radius of the dynamic bodies),
+ * so at least 2,097,152 m (about 2.1e6 m). (Beyond 1,048,576 cells, cells far apart share a list; that only adds more
+ * candidates to test.) A collider whose bounds reach beyond that, also one at an infinite position, is handled like a
+ * collider larger than a cell: it is still simulated, it still collides with every other collider and queries near it
+ * still find it, but each step tests it against every collider, so many such colliders make the step slow. Nothing
+ * throws, every query returns (also a ray cast from any distance), and bodies near the origin move exactly as without
+ * it. Float precision that far out is coarse (about 0.25 m at 2e6 m), so contacts there are rough, and a ray cast from
+ * near the origin can miss a small collider about 1e6 m away or more; keep a game's play area well inside that range.
+ *
+ * <p>
  * A step does not allocate once it has warmed up: collider shapes are cached and refreshed in place, narrowphase tests
  * fill a reused contact, pairs are pooled and the pair bookkeeping uses primitive hash tables.
  */
@@ -1746,7 +1757,9 @@ public class PhysicsSystem implements ISystem {
 
   /**
    * Visits the grid cells along the ray in order (3D DDA) and tests their colliders, stopping once the next cell
-   * starts beyond the nearest hit. The ray is first clipped to the box of all occupied cells.
+   * starts beyond the nearest hit. The ray is first clipped to the box of all occupied cells. A ray that enters that
+   * box from far away (see {@link #FAR_WALK_CELLS}) is walked by {@link #walkGridFar} instead, and the walk stops if
+   * the float ray parameter stops advancing, so it always ends.
    */
   private void walkGrid(RayQuery q, int stamp) {
     final var g = this.grid;
@@ -1783,6 +1796,10 @@ public class PhysicsSystem implements ISystem {
         return;
       }
     }
+    if (t0 > FAR_WALK_CELLS * size) {
+      walkGridFar(q, stamp);
+      return;
+    }
     final float sx = o.x + d.x * t0;
     final float sy = o.y + d.y * t0;
     final float sz = o.z + d.z * t0;
@@ -1799,6 +1816,7 @@ public class PhysicsSystem implements ISystem {
     float nextY = boundary(o.y, d.y, cy, stepY, size);
     float nextZ = boundary(o.z, d.z, cz, stepZ, size);
     float enter = t0;
+    int stalled = 0;
     while (enter <= q.best && enter <= t1) {
       final var ids = g.cellAt(cx, cy, cz);
       if (ids != null) {
@@ -1806,6 +1824,7 @@ public class PhysicsSystem implements ISystem {
           testOnce(q, ids.get(k), stamp);
         }
       }
+      final float before = enter;
       if (nextX <= nextY && nextX <= nextZ) {
         enter = nextX;
         nextX += dtX;
@@ -1819,7 +1838,124 @@ public class PhysicsSystem implements ISystem {
         nextZ += dtZ;
         cz += stepZ;
       }
+      // a corner shared by all three axes repeats the parameter at most three times in a row; more often means one
+      // axis no longer advances (adding a cell is below the float spacing there), so the walk would never end
+      if (enter == before) {
+        if (++stalled >= STALLED_STEPS) {
+          return;
+        }
+      } else {
+        stalled = 0;
+      }
     }
+  }
+
+  /**
+   * A ray that enters the occupied box farther than this many cells from its origin is walked by
+   * {@link #walkGridFar}: in float, adding one cell to a ray parameter of 2^24 cells or more no longer changes it, and
+   * the float walk is coarse well before that. Rays from within the grid's range of a scene within it never get here
+   * (a cell is at least 0.5 m and 2^23 cells is more than the diagonal of a cube 2e6 m wide), so they walk exactly as
+   * before.
+   */
+  private static final float FAR_WALK_CELLS = 1 << 23;
+  /** Steps in a row without the ray parameter advancing after which a walk stops (see {@link #walkGrid}). */
+  private static final int STALLED_STEPS = 4;
+
+  /**
+   * {@link #walkGrid} for a ray that enters the occupied box far from its origin: clips in double and then walks from
+   * the entry point, with ray parameters measured from there, so they stay small and keep resolving a cell however far
+   * away the origin is. The colliders are still tested against the caller's ray, as everywhere else.
+   */
+  private void walkGridFar(RayQuery q, int stamp) {
+    final var g = this.grid;
+    final double size = g.cellSize();
+    final double best0 = q.best;
+    double t0 = 0.0;
+    double t1 = best0;
+    for (int a = 0; a < 3; a++) {
+      final double oa = a == 0 ? q.origin.x : a == 1 ? q.origin.y : q.origin.z;
+      final double da = a == 0 ? q.dir.x : a == 1 ? q.dir.y : q.dir.z;
+      final double lo = g.minCell(a) * size;
+      final double hi = (g.maxCell(a) + 1.0) * size;
+      if (Math.abs(da) < 1e-12) {
+        if (oa < lo || oa > hi) {
+          return;
+        }
+        continue;
+      }
+      double ta = (lo - oa) / da;
+      double tb = (hi - oa) / da;
+      if (ta > tb) {
+        final double tmpT = ta;
+        ta = tb;
+        tb = tmpT;
+      }
+      t0 = Math.max(t0, ta);
+      t1 = Math.min(t1, tb);
+      if (t0 > t1) {
+        return;
+      }
+    }
+    final double dx = q.dir.x;
+    final double dy = q.dir.y;
+    final double dz = q.dir.z;
+    // the entry point; parameters below are measured from here
+    final double px = q.origin.x + dx * t0;
+    final double py = q.origin.y + dy * t0;
+    final double pz = q.origin.z + dz * t0;
+    int cx = clampCell((int) Math.floor(px / size), 0);
+    int cy = clampCell((int) Math.floor(py / size), 1);
+    int cz = clampCell((int) Math.floor(pz / size), 2);
+    final int stepX = dx > 0.0 ? 1 : -1;
+    final int stepY = dy > 0.0 ? 1 : -1;
+    final int stepZ = dz > 0.0 ? 1 : -1;
+    final double dtX = Math.abs(dx) < 1e-12 ? Double.MAX_VALUE : size / Math.abs(dx);
+    final double dtY = Math.abs(dy) < 1e-12 ? Double.MAX_VALUE : size / Math.abs(dy);
+    final double dtZ = Math.abs(dz) < 1e-12 ? Double.MAX_VALUE : size / Math.abs(dz);
+    double nextX = boundaryFrom(px, dx, cx, stepX, size);
+    double nextY = boundaryFrom(py, dy, cy, stepY, size);
+    double nextZ = boundaryFrom(pz, dz, cz, stepZ, size);
+    final double end = t1 - t0;
+    double enter = 0.0;
+    int stalled = 0;
+    while (enter <= q.best - t0 && enter <= end) {
+      final var ids = g.cellAt(cx, cy, cz);
+      if (ids != null) {
+        for (int k = 0; k < ids.size(); k++) {
+          testOnce(q, ids.get(k), stamp);
+        }
+      }
+      final double before = enter;
+      if (nextX <= nextY && nextX <= nextZ) {
+        enter = nextX;
+        nextX += dtX;
+        cx += stepX;
+      } else if (nextY <= nextZ) {
+        enter = nextY;
+        nextY += dtY;
+        cy += stepY;
+      } else {
+        enter = nextZ;
+        nextZ += dtZ;
+        cz += stepZ;
+      }
+      if (enter == before) {
+        if (++stalled >= STALLED_STEPS) {
+          return;
+        }
+      } else {
+        stalled = 0;
+      }
+    }
+  }
+
+  /** Like {@link #boundary} in double, for a ray starting at {@code p}. */
+  private static double boundaryFrom(double p, double d, int c, int step, double size) {
+    if (Math.abs(d) < 1e-12) {
+      return Double.MAX_VALUE;
+    }
+    final double edge = (step > 0 ? c + 1.0 : c) * size;
+    return (edge - p) / d;
   }
 
   private int clampCell(int c, int axis) {
