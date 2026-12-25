@@ -12,10 +12,15 @@ import lombok.Getter;
  * culling static render geometry (persistent, updated incrementally).
  *
  * <p>
- * The grid covers cell coordinates from -{@code 2^22} to {@code 2^22} (4,194,304 cells, so 4,194,304 &times;
- * {@link #cellSize()} world units) on each axis. A sphere whose bounding box reaches beyond that (including infinite
- * coordinates) also goes to the large list, so any finite or infinite input is accepted and the cell loops stay
- * small. A NaN coordinate counts as cell 0.
+ * Range, per axis: cells are exact for cell coordinates from -{@code 2^20} to {@code 2^20 - 1} (1,048,576 cells, so
+ * about 1,048,576 &times; {@link #cellSize()} world units on each side of the origin). Cell keys keep 21 bits per
+ * axis, so from {@code 2^20} to {@code 2^22} cells (4,194,304 &times; {@link #cellSize()}) a sphere is still kept in
+ * the cells, but cells whose coordinates differ by a multiple of {@code 2^21} share one list: lookups there can
+ * return extra ids (harmless for callers that test each id's own bounds), and {@link #forEachCell} (also
+ * {@link #forEachCellInBox} when it falls back to it) reports the bounds of the shared cell inside the exact range,
+ * not the real ones, so a caller that skips cells by their bounds (such as culling) can wrongly skip those spheres.
+ * A sphere whose bounding box reaches beyond {@code 2^22} cells (including infinite coordinates) goes to the large
+ * list, so any finite or infinite input is accepted and the cell loops stay small. A NaN coordinate counts as cell 0.
  *
  * <p>
  * Cells live in a primitive-keyed hash map and cell lists and per-id bookkeeping arrays are recycled, so rebuilding the
@@ -374,7 +379,8 @@ public final class SpatialGrid {
 
   /**
    * Largest cell coordinate (by magnitude) kept in the cells; farther spheres go to the large list. At this distance
-   * a float still resolves half a cell. Keys keep 21 bits per axis, so cells 2^21 apart share a list as before.
+   * a float still resolves half a cell. Keys keep 21 bits per axis, so beyond 2^20 cells, cells 2^21 apart share a
+   * list as before (see the class comment).
    */
   private static final int MAX_CELL = 1 << 22;
   private static final long MASK = 0x1FFFFFL; // 21 bits per axis

@@ -2,10 +2,14 @@ package engine.physics;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.time.Duration;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 import org.joml.Vector3f;
 import org.junit.jupiter.api.Test;
@@ -112,6 +116,98 @@ class FarBodyTest {
         assertEquals(1, physics.overlapSphere(scene, new Vector3f(-3f, 2f, 1f), 0.1f, c -> true).size());
       }
     }
+  }
+
+  /** "collider name @ distance" or "miss". */
+  private static String describe(Optional<RayHit> hit) {
+    return hit.map(h -> h.collider().entity().name() + " @ " + h.distance()).orElse("miss");
+  }
+
+  /**
+   * The distance of the hit or "miss", to compare a grid query with the same query testing every collider. Not the
+   * collider: that far out several colliders are at the same float distance, and which of those wins depends on the
+   * order they are tested in.
+   */
+  private static String distance(Optional<RayHit> hit) {
+    return hit.map(h -> Float.toString(h.distance())).orElse("miss");
+  }
+
+  /** The distances of the ray, sphere and capsule casts from {@code from} along {@code dir} that skip {@code skip}. */
+  private static String casts(PhysicsSystem physics, Scene scene, Vector3f from, Vector3f dir, float length,
+      Entity skip) {
+    final var top = new Vector3f(from).add(0f, 1f, 0f);
+    return distance(physics.raycast(scene, from, dir, Float.MAX_VALUE, c -> c.entity() != skip)) + " | "
+        + distance(physics.raycast(scene, from, dir, length, c -> c.entity() != skip)) + " | "
+        + distance(physics.sphereCast(scene, from, 0.3f, dir, Float.MAX_VALUE, c -> c.entity() != skip)) + " | "
+        + distance(physics.capsuleCast(scene, from, top, 0.3f, dir, length, c -> c.entity() != skip));
+  }
+
+  @Test
+  void castsFromTheFarBodyTowardsTheSceneReturnAndMatchTestingEveryCollider() {
+    // a projectile's or character's ray skips its own body: from far away the grid walk used to never end
+    assertTimeoutPreemptively(Duration.ofSeconds(20), () -> {
+      for (final float v : FAR) {
+        for (int a = 0; a < 3; a++) {
+          final var at = axis(a, v);
+          final var scene = scene(at, new ArrayList<>());
+          final var physics = new PhysicsSystem(new MessageService());
+          physics.update(scene, 1.0 / 60);
+          final Entity far = scene.stream().filter(e -> e.name().equals("far")).findFirst().orElseThrow();
+          final var from = new Vector3f(far.transform().position());
+          // towards the origin, and towards the box stack from straight above or beside it
+          for (final var target : new Vector3f[] { new Vector3f(), new Vector3f(0f, 0.5f, 0f) }) {
+            final var dir = new Vector3f(target).sub(from);
+            if (!Float.isFinite(dir.lengthSquared()) || dir.lengthSquared() == 0f) {
+              dir.set(at).negate().normalize();
+            } else {
+              dir.normalize();
+            }
+            if (!dir.isFinite()) {
+              continue; // from an infinite position there is no direction to the scene
+            }
+            final float length = 2f * Math.abs(v);
+            physics.bruteForceBroadphase = false;
+            final String grid = casts(physics, scene, from, dir, length, far);
+            physics.bruteForceBroadphase = true;
+            final String every = casts(physics, scene, from, dir, length, far);
+            assertEquals(every, grid, "far body at " + at + " towards " + target);
+          }
+          if (a == 1 && Float.isFinite(v) && v > 0f && v < 1e20f) {
+            // straight down onto the stack: the ray finds the top box
+            physics.bruteForceBroadphase = false;
+            final var hit = physics.raycast(scene, from, new Vector3f(0f, -1f, 0f), Float.MAX_VALUE,
+                c -> c.entity() != far);
+            assertTrue(hit.isPresent() && hit.get().collider().entity().name().startsWith("box"),
+                "far body at " + at + ": " + describe(hit));
+          }
+        }
+      }
+    });
+  }
+
+  @Test
+  void raysFromFarAwayWithoutAFarBodyReturn() {
+    assertTimeoutPreemptively(Duration.ofSeconds(20), () -> {
+      final var scene = scene(null, new ArrayList<>());
+      final var physics = new PhysicsSystem(new MessageService());
+      physics.update(scene, 1.0 / 60);
+      for (final float d : new float[] { 1e7f, 3.3e7f, 1e8f, 1.5e10f, 1e12f, 1e30f }) {
+        // straight down: hits the floor or a box (the floor is 20 m wide)
+        final var down = physics.raycast(scene, new Vector3f(0f, d, 0f), new Vector3f(0f, -1f, 0f), Float.MAX_VALUE);
+        if (d < 1e20f) {
+          assertTrue(down.isPresent(), "from (0, " + d + ", 0): " + describe(down));
+        }
+        // diagonal from (d, d, d) towards the origin: returns, and the grid finds what testing every collider finds
+        final var from = new Vector3f(d, d, d);
+        final var dir = new Vector3f(-1f, -1f, -1f).normalize();
+        physics.bruteForceBroadphase = false;
+        final String grid = distance(physics.raycast(scene, from, dir, Float.MAX_VALUE));
+        physics.bruteForceBroadphase = true;
+        final String every = distance(physics.raycast(scene, from, dir, Float.MAX_VALUE));
+        physics.bruteForceBroadphase = false;
+        assertEquals(every, grid, "diagonal from " + from);
+      }
+    });
   }
 
   @Test
