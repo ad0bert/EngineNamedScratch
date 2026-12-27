@@ -136,6 +136,8 @@ public class Engine {
   private volatile int startHeight;
   private boolean appliedVsync;
   private final FixedTimestep timestep;
+  /** The alpha the scene of the current (or last) frame is rendered with; 1 before the first frame and headless. */
+  private volatile float interpolationAlpha = 1f;
   @Getter private final PhysicsSystem physics = new PhysicsSystem(this.messages);
   /** Where the frame time goes: each system, the game's update, rendering (shown by the F3 overlay). */
   @Getter private final Profiler profiler = new Profiler();
@@ -275,6 +277,22 @@ public class Engine {
     return this.timestep.timeScale();
   }
 
+  /**
+   * How far the frame being drawn is between the last two fixed steps: 0 is the state of the step before the last, 1
+   * the state of the last step. It is exactly the value the scene of the current frame is rendered with, read once
+   * per frame, so it does not change while the frame is drawn. Meant for {@link GameState#draw} and
+   * {@link Overlay}s that place 2D content (name tags, health bars, markers) over the 3D scene: project with
+   * {@link engine.ecs.Transform#interpolatedWorldMatrix} and {@link engine.render.Camera#viewMatrix} at this alpha,
+   * and the marker stays on what the scene shows while the camera or the target moves.
+   *
+   * <p>
+   * Always in [0, 1]. Before the first frame, and without a window ({@link #runHeadless}, {@link #startHeadless} /
+   * {@link #runTicks}, {@code -Dengine.headless=true}), where nothing is interpolated, it is 1: the last step.
+   */
+  public float interpolationAlpha() {
+    return this.interpolationAlpha;
+  }
+
   /** Whether the engine runs without a window ({@link #runHeadless} or {@link #startHeadless}). */
   public boolean isHeadless() {
     return this.headless;
@@ -288,6 +306,11 @@ public class Engine {
    * belongs to the thread that called this.
    */
   public void startHeadless() {
+    startHeadless(new NullRenderBackend());
+  }
+
+  /** {@link #startHeadless()} with another backend; tests use it to drive {@link #frame} with a recording backend. */
+  void startHeadless(RenderBackend renderer) {
     if (this.headless || this.window != null) {
       throw new IllegalStateException("the engine has already been started");
     }
@@ -295,7 +318,7 @@ public class Engine {
     System.setProperty("java.awt.headless", "true");
     this.busy = true;
     try {
-      setUp(new NullRenderBackend(), false);
+      setUp(renderer, false);
     } finally {
       this.busy = false;
     }
@@ -932,6 +955,21 @@ public class Engine {
     this.backend.dispose();
   }
 
+  /**
+   * One frame of the windowed loop: the steps the wall time allows, then the scene rendered (with the overlays and
+   * game states drawn) at the alpha read once here, which {@link #interpolationAlpha()} returns until the next frame.
+   * Package-private so that tests drive it headless.
+   */
+  void frame(long nowNanos, int width, int height) {
+    this.timestep.advance(nowNanos, this::step);
+    this.scene.flush();
+    final float alpha = this.timestep.alpha();
+    this.interpolationAlpha = alpha;
+    this.profiler.begin(this.renderSection);
+    this.backend.render(this.scene, alpha, width, height, this.drawn);
+    this.profiler.end();
+  }
+
   private final class Loop implements GLEventListener {
     @Override
     public void init(GLAutoDrawable drawable) {
@@ -956,12 +994,7 @@ public class Engine {
         Engine.this.hotReload.poll();
         profiler.end();
       }
-      Engine.this.timestep.advance(System.nanoTime(), Engine.this::step);
-      Engine.this.scene.flush();
-      profiler.begin(Engine.this.renderSection);
-      Engine.this.backend.render(Engine.this.scene, Engine.this.timestep.alpha(), drawable.getSurfaceWidth(),
-          drawable.getSurfaceHeight(), Engine.this.drawn);
-      profiler.end();
+      frame(System.nanoTime(), drawable.getSurfaceWidth(), drawable.getSurfaceHeight());
       profiler.endFrame();
       Engine.this.frameCount++;
       captureIfRequested(drawable.getSurfaceWidth(), drawable.getSurfaceHeight());
