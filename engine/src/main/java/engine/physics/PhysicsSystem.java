@@ -51,13 +51,17 @@ import lombok.Getter;
  * <p>
  * Ray, sphere and capsule casts and overlap queries return without throwing from any position, also an infinite or NaN
  * one, with any direction and length. A ray cast from farther than 1,048,576 m on any axis is clipped to the occupied
- * cells in double precision and walks at most as many cells as those span on the three axes together, and its shape
- * tests start on the ray just before each collider; so it finds its nearest hit at the same distance as testing every
- * collider does. From about 2.1e9 m on (2^31 m for 0.5 m cells, farther for larger ones) it tests every collider
- * instead of walking the cells. Positions are floats, so far out they are coarse (0.125 m apart at 2e6 m, 8 m at 1e8
- * m): contacts there are rough, and so are the hit points and distances of queries from there. A ray cast from within
- * 1,048,576 m of the origin walks the cells in float as before and may miss a small collider about 1e6 m away or more.
- * Keep a game's play area well inside 1e6 m.
+ * cells in double precision and walks at most as many cells as those span on the three axes together. Against a
+ * collider less than half as far from the origin (largest axis) as the ray's origin, its shape tests start just
+ * before that collider, at a point on the ray found in double and rounded to float; against colliders farther out,
+ * such as those of a play area around the ray's origin, they start at the ray's origin as before. So it finds its
+ * nearest hit at the same distance as testing every collider does. From about 2.1e9 m on (2^31 m for 0.5 m cells,
+ * farther for larger ones) it tests every collider instead of walking the cells. Positions are floats, so far out
+ * they are coarse (0.125 m apart at 2e6 m, 8 m at 1e8 m): contacts there are rough, and so are the hit points and
+ * distances of queries from there. Hit distances are floats as well, so colliders closer together along the ray than
+ * the float spacing at their distance tie, and either may be returned (2 m apart from about 1.7e7 m). A ray cast from
+ * within 1,048,576 m of the origin walks the cells in float as before and may miss a small collider about 1e6 m away
+ * or more, or hit the wrong one. Keep a game's play area well inside 1e6 m.
  *
  * <p>
  * A step does not allocate once it has warmed up: collider shapes are cached and refreshed in place, narrowphase tests
@@ -1731,8 +1735,7 @@ public class PhysicsSystem implements ISystem {
       c.refresh();
       c.cachedCenter(this.bounds.c());
       this.bounds.r = c.cachedRadius() + this.inflate;
-      if (isFar(this.origin)) {
-        testFromNear(c);
+      if (isFar(this.origin) && testFromNear(c)) {
         return;
       }
       if (Narrowphase.raySphere(this.bounds, this.origin, this.dir, this.best) == null) {
@@ -1753,10 +1756,16 @@ public class PhysicsSystem implements ISystem {
     /**
      * {@link #test} for a ray from farther than {@link #FAR_ORIGIN}: the shape tests run in float, which that far from
      * the shape no longer resolves it (8 m apart at 1e8 m). So they start from the point on the ray just before the
-     * collider's bounds, found in double, and that distance is added back. From about 1e16 m on, double can place that
-     * point metres or more off the ray (exactly on it for a ray along an axis).
+     * collider's bounds, found in double and rounded to float, and that distance is added back; but only if that start
+     * is less than half as far from the world origin (largest axis) as the ray's origin, so that its rounding is finer
+     * than the origin's. Otherwise (the ray's origin and the collider both far out, or the origin near or in the
+     * bounds) this returns false and the caller tests from the origin as before: float differences of nearby positions
+     * are exact. From about 1e16 m on, double can place the start metres or more off the ray (exactly on it for a ray
+     * along an axis).
+     *
+     * @return true if the collider was handled here, false to test it from the ray's origin
      */
-    private void testFromNear(Collider c) {
+    private boolean testFromNear(Collider c) {
       final var center = this.bounds.c();
       final double dx = this.dir.x;
       final double dy = this.dir.y;
@@ -1768,31 +1777,38 @@ public class PhysicsSystem implements ISystem {
       final double oz = (double) this.origin.z - center.z;
       final double along = -(ox * dx + oy * dy + oz * dz) / dd; // the ray parameter nearest to the center
       final double margin = this.bounds.r + 1.0;
-      double skipped = along - margin;
+      final double skipped = along - margin;
       if (!Double.isFinite(skipped) || skipped <= 0.0) {
-        skipped = 0.0; // starts near the collider (or at an infinite or NaN origin): test from the origin
-        this.start.set(this.origin);
-      } else if (skipped > this.best) {
-        return; // the bounds start beyond the nearest hit so far
-      } else {
-        // the ray's offset from the center; projecting it once more removes what rounding left along the ray, so a ray
-        // along an axis stays exact however far away it starts
-        double px = ox + dx * along;
-        double py = oy + dy * along;
-        double pz = oz + dz * along;
-        final double back = (px * dx + py * dy + pz * dz) / dd;
-        px -= dx * back;
-        py -= dy * back;
-        pz -= dz * back;
-        this.start.set((float) (center.x + px - dx * margin), (float) (center.y + py - dy * margin),
-            (float) (center.z + pz - dz * margin));
+        return false; // starts near the collider (or at an infinite or NaN origin): test from the origin
       }
+      // the ray's offset from the center; projecting it once more removes what rounding left along the ray, so a ray
+      // along an axis stays exact however far away it starts
+      double px = ox + dx * along;
+      double py = oy + dy * along;
+      double pz = oz + dz * along;
+      final double back = (px * dx + py * dy + pz * dz) / dd;
+      px -= dx * back;
+      py -= dy * back;
+      pz -= dz * back;
+      final double sx = center.x + px - dx * margin;
+      final double sy = center.y + py - dy * margin;
+      final double sz = center.z + pz - dz * margin;
+      final double startFar = Math.max(Math.abs(sx), Math.max(Math.abs(sy), Math.abs(sz)));
+      final var o = this.origin;
+      final float originFar = Math.max(Math.abs(o.x), Math.max(Math.abs(o.y), Math.abs(o.z)));
+      if (!(startFar < originFar * 0.5)) {
+        return false; // the start would be rounded about as coarsely as the origin: test from the origin
+      }
+      if (skipped > this.best) {
+        return true; // the bounds start beyond the nearest hit so far
+      }
+      this.start.set((float) sx, (float) sy, (float) sz);
       final float rest = (float) (this.best - skipped);
       if (Narrowphase.raySphere(this.bounds, this.start, this.dir, rest) == null) {
-        return;
+        return true;
       }
       if (this.accept != null && !this.accept.test(c)) {
-        return;
+        return true;
       }
       final var r = this.inflate > 0f ? Narrowphase.sweepSphere(c, this.start, this.dir, rest, this.inflate)
           : Narrowphase.ray(c, this.start, this.dir, rest);
@@ -1804,6 +1820,7 @@ public class PhysicsSystem implements ISystem {
           this.bestNormal = r.normal();
         }
       }
+      return true;
     }
   }
 

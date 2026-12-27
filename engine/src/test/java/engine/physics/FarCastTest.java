@@ -229,6 +229,9 @@ class FarCastTest {
   void floatPositionsFarOutAreAsCoarseAsTheJavadocSays() {
     assertEquals(0.125f, Math.ulp(2e6f), 0f);
     assertEquals(8f, Math.ulp(1e8f), 0f);
+    // hit distances tie for colliders 2 m apart from about 1.7e7 m (just above 2^24 m)
+    assertEquals(1f, Math.ulp(1.6e7f), 0f);
+    assertEquals(2f, Math.ulp(1.7e7f), 0f);
     // the switch to testing every collider for 0.5 m cells: double resolves a millionth of a cell below 2^31 m
     assertTrue(Math.ulp(0x1p31 - 1.0) < 0.5 * 0x1p-20 && !(Math.ulp(0x1p31) < 0.5 * 0x1p-20));
   }
@@ -280,5 +283,165 @@ class FarCastTest {
       assertTrue(p.y > 0.05f && p.y < 3f, "on its floor: " + p);
     }
     assertEquals(11, physics.overlapSphere(scene, new Vector3f(1.9e6f, 0.5f, 0f), 2f, c -> true).size());
+  }
+
+  @Test
+  void aRayBetweenTwoPointsFarOutHitsTheBallItPassesThrough() {
+    // QA round 3 (B5): origin and ball both at 1.5e6 m; the ray passes 0.406 m from the centre of a 0.433 m ball
+    final var scene = new Scene();
+    final var ball = new Entity("ball");
+    ball.transform().position().set(1500014.9f, 3.234726f, 9.2243805f);
+    ball.add(new SphereCollider(0.43281645f));
+    scene.add(ball);
+    scene.flush();
+    final var physics = stepped(scene);
+    final var from = new Vector3f(1500014.6f, 2.4849172f, 13.158771f);
+    final var dir = new Vector3f(-0.030175371f, 0.22741671f, -0.97332984f);
+    for (final float max : new float[] { Float.MAX_VALUE, 100f }) {
+      final var hit = physics.raycast(scene, from, dir, max);
+      assertTrue(hit.isPresent(), "max " + max);
+      assertEquals(3.8416822, hit.get().distance(), 1e-3, "max " + max);
+    }
+  }
+
+  @Test
+  void raysWithinAPlayAreaAt1point5e6MetresFindTheNearestBall() {
+    localRays(1.5e6, 1501);
+  }
+
+  @Test
+  void raysWithinAPlayAreaAt8e6MetresFindTheNearestBall() {
+    localRays(8e6, 8001);
+  }
+
+  /**
+   * 80 small balls in a 30 m play area at {@code offset} m on x, and 3,000 rays 2 to 27 m long from inside it: each
+   * finds the ball that a double-precision calculation finds, at that distance to within 1 cm (rays that pass within
+   * 1 cm of a ball's surface are left out). Before QA round 3's fix, about a quarter of these were wrong.
+   */
+  private static void localRays(double offset, int seed) {
+    final var scene = new Scene();
+    final var rnd = new Random(seed);
+    final List<Entity> balls = new ArrayList<>();
+    for (int i = 0; i < 80; i++) {
+      final var e = new Entity("s" + i);
+      e.transform().position().set((float) (offset + rnd.nextDouble() * 30 - 15), (float) (rnd.nextDouble() * 10),
+          (float) (rnd.nextDouble() * 30 - 15));
+      e.add(new SphereCollider(0.1f + rnd.nextFloat() * 0.4f));
+      if (i % 2 == 0) {
+        final var b = new Rigidbody();
+        b.useGravity = false;
+        e.add(b);
+      }
+      scene.add(e);
+      balls.add(e);
+    }
+    scene.flush();
+    final var physics = stepped(scene);
+    for (final var e : balls) { // the queries run against where the balls are now
+      final var b = e.findOrNull(Rigidbody.class);
+      if (b != null) {
+        b.velocity.zero();
+      }
+    }
+    physics.syncQueries(scene);
+    int rays = 0;
+    int hits = 0;
+    for (int i = 0; i < 3000; i++) {
+      final var t = balls.get(rnd.nextInt(balls.size())).transform().position();
+      final var dir = new Vector3f((float) rnd.nextGaussian(), (float) rnd.nextGaussian(), (float) rnd.nextGaussian())
+          .normalize();
+      final float back = 2 + rnd.nextFloat() * 25;
+      final var from = new Vector3f(t.x - dir.x * back + (rnd.nextFloat() - 0.5f),
+          t.y - dir.y * back + (rnd.nextFloat() - 0.5f), t.z - dir.z * back + (rnd.nextFloat() - 0.5f));
+      final double[] want = nearestBall(balls, from, dir);
+      if (want[2] < 0.01) {
+        continue; // grazing
+      }
+      rays++;
+      final var hit = physics.raycast(scene, from, dir, Float.MAX_VALUE);
+      final String expected = want[0] < 0 ? "miss" : balls.get((int) want[0]).name() + "@" + (float) want[1];
+      final String actual = hit.map(h -> h.collider().entity().name() + "@" + h.distance()).orElse("miss");
+      if (want[0] < 0) {
+        assertEquals(expected, actual, "from " + from + " along " + dir);
+      } else {
+        hits++;
+        assertTrue(hit.isPresent() && hit.get().collider().entity() == balls.get((int) want[0])
+            && Math.abs(hit.get().distance() - want[1]) <= 0.01, "from " + from + " along " + dir + ": expected "
+                + expected + ", got " + actual);
+      }
+    }
+    assertTrue(rays > 2500 && hits > rays / 5, rays + " rays, " + hits + " hits");
+  }
+
+  /** In double: {index of the nearest ball hit or -1, its distance, the smallest |miss distance - radius| of all}. */
+  private static double[] nearestBall(List<Entity> balls, Vector3f from, Vector3f dir) {
+    final double len = Math.sqrt((double) dir.x * dir.x + (double) dir.y * dir.y + (double) dir.z * dir.z);
+    final double dx = dir.x / len;
+    final double dy = dir.y / len;
+    final double dz = dir.z / len;
+    double best = Double.MAX_VALUE;
+    int index = -1;
+    double margin = Double.MAX_VALUE;
+    for (int i = 0; i < balls.size(); i++) {
+      final var p = balls.get(i).transform().position();
+      final double r = balls.get(i).findOrNull(SphereCollider.class).boundingRadius();
+      final double ox = (double) from.x - p.x;
+      final double oy = (double) from.y - p.y;
+      final double oz = (double) from.z - p.z;
+      final double b = ox * dx + oy * dy + oz * dz;
+      final double px = ox - dx * b;
+      final double py = oy - dy * b;
+      final double pz = oz - dz * b;
+      final double perp = Math.sqrt(px * px + py * py + pz * pz);
+      margin = Math.min(margin, Math.abs(perp - r));
+      if (perp > r || b > 0) {
+        continue;
+      }
+      final double t = Math.max(0.0, -b - Math.sqrt(r * r - perp * perp));
+      if (t < best) {
+        best = t;
+        index = i;
+      }
+    }
+    return new double[] { index, best, margin };
+  }
+
+  @Test
+  void aFastContinuousBallFarOutStopsOnAMeshAsAtTheOrigin() {
+    // QA round 3 (B5): at 8,388,608 m the sweep tunnelled through the quad in 4 of these 72 cases
+    for (final double offset : new double[] { 0.0, 8388608.0 }) {
+      for (final float radius : new float[] { 0.3f, 0.6f, 1f, 2f }) {
+        for (final float angle : new float[] { 5f, 10f, 15f, 20f, 45f, 80f }) {
+          for (final float cross : new float[] { -2.75f, -2f, 0f }) {
+            final var scene = new Scene();
+            final var mesh = new Entity("mesh");
+            mesh.transform().position().set((float) offset, 0f, 0f);
+            mesh.add(new MeshCollider(new float[] { -3, 0, -3, 3, 0, -3, 3, 0, 3, -3, 0, 3 },
+                new int[] { 0, 2, 1, 0, 3, 2 }));
+            scene.add(mesh);
+            final var ball = new Entity("ball");
+            ball.transform().position().set((float) offset, 50f, 0f);
+            ball.add(new SphereCollider(radius));
+            final var body = new Rigidbody();
+            body.useGravity = false;
+            body.continuous = true;
+            ball.add(body);
+            scene.add(ball);
+            scene.flush();
+            final var physics = stepped(scene);
+            // 10 m per step, from above the quad to below it, crossing it near its edge
+            final double a = Math.toRadians(angle);
+            final float speed = 600f;
+            final double s = speed / 60.0 * 0.6;
+            ball.transform().position().set((float) (offset + cross - Math.cos(a) * s), (float) (Math.sin(a) * s), 0f);
+            body.velocity.set((float) (Math.cos(a) * speed), (float) (-Math.sin(a) * speed), 0f);
+            physics.update(scene, 1.0 / 60);
+            assertTrue(ball.transform().position().y >= 0f, "offset " + offset + " radius " + radius + " angle "
+                + angle + " cross " + cross + ": " + ball.transform().position());
+          }
+        }
+      }
+    }
   }
 }
