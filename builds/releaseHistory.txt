@@ -1,3 +1,21 @@
+Version 0.15.1
+Slopes, packed spots, tilted shapes and solid hulls. Contains:
+- Physics: character controllers land on walkable slopes while moving up them (#109, #110) and slide down slopes too
+  steep to stand on at the same speed at any frame rate; known issue: restore(State) in the air loses the slide speed,
+  about 0.68 to 1.61 m off after sliding off a 3 to 16 m slope (#118, fix planned in #124)
+- Navigation: capsule agents reach spots packed close together on narrow walkways and stairs; hasArrived() can be true
+  up to 1.0 m from such a spot (1.4 m when others shut it in) (#84); agents sent to spots on a grid cell corner get
+  detours and end on the spot (#120)
+- Physics: distance tests and shape casts no longer report an overlap for tilted cylinders and rotated boxes and hulls
+  that are apart (#88)
+- Physics: ConvexHullCollider builds closed, solid hulls from thin point clouds (#128) and rejects flat or nearly flat
+  points (thinner than about 1e-5 of their size, a few slivers up to 2e-5) with an IllegalArgumentException instead
+  of a NaN hull (#125)
+- Physics: a body far from the origin no longer crashes PhysicsSystem.update; known issues far out: rays from about
+  1e22 m along directions with two equal components can hang, rays from about 1e7 m can miss, and static geometry
+  from about 1.2e6 m can be culled from rendering (#129)
+- Engine: saveScreenshot saves the next frame also with engine.exitAfterFrames (#98, #112)
+
 Version 0.15.0
 Heightfield colliders for terrain. Contains:
 - Physics: HeightfieldCollider(columns, rows, spacing, heights) collides like a MeshCollider over Terrain.chunkMesh
