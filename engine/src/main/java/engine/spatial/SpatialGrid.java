@@ -12,6 +12,17 @@ import lombok.Getter;
  * culling static render geometry (persistent, updated incrementally).
  *
  * <p>
+ * Range, per axis: cells are exact for cell coordinates from -{@code 2^20} to {@code 2^20 - 1} (1,048,576 cells, so
+ * about 1,048,576 &times; {@link #cellSize()} world units on each side of the origin). Cell keys keep 21 bits per
+ * axis, so from {@code 2^20} to {@code 2^22} cells (4,194,304 &times; {@link #cellSize()}) a sphere is still kept in
+ * the cells, but cells whose coordinates differ by a multiple of {@code 2^21} share one list: lookups there can
+ * return extra ids (harmless for callers that test each id's own bounds), and {@link #forEachCell} (also
+ * {@link #forEachCellInBox} when it falls back to it) reports the bounds of the shared cell inside the exact range,
+ * not the real ones, so a caller that skips cells by their bounds (such as culling) can wrongly skip those spheres.
+ * A sphere whose bounding box reaches beyond {@code 2^22} cells (including infinite coordinates) goes to the large
+ * list, so any finite or infinite input is accepted and the cell loops stay small. A NaN coordinate counts as cell 0.
+ *
+ * <p>
  * Cells live in a primitive-keyed hash map and cell lists and per-id bookkeeping arrays are recycled, so rebuilding the
  * grid every step ({@link #clear()} followed by inserts) allocates nothing once it has warmed up.
  */
@@ -168,7 +179,7 @@ public final class SpatialGrid {
   @Getter private final float cellSize;
   private final CellMap cells = new CellMap();
   private final List<IntList> pool = new ArrayList<>();
-  /** Ids of spheres too large for the grid; callers must test them against everything. */
+  /** Ids of spheres too large for the grid or beyond its range; callers must test them against everything. */
   @Getter private final IntList large = new IntList();
   // per id: the cell keys it is registered in (arrays are reused) and whether it went to the large list
   private long[][] memberKeys = new long[16][];
@@ -187,7 +198,10 @@ public final class SpatialGrid {
   }
 
 
-  /** Registers (or re-registers) {@code id}. */
+  /**
+   * Registers (or re-registers) {@code id}. Goes to the {@link #large()} list instead of the cells when the radius is
+   * larger than a cell or the sphere's box reaches beyond the grid's range (see the class comment).
+   */
   public void insert(int id, float x, float y, float z, float radius) {
     remove(id);
     if (id >= this.memberKeys.length) {
@@ -208,6 +222,12 @@ public final class SpatialGrid {
     final int y1 = cell(y + radius);
     final int z0 = cell(z - radius);
     final int z1 = cell(z + radius);
+    // the float to int cast saturates, so this also catches infinities; keeps the loops below short and in range
+    if (x0 < -MAX_CELL || y0 < -MAX_CELL || z0 < -MAX_CELL || x1 > MAX_CELL || y1 > MAX_CELL || z1 > MAX_CELL) {
+      this.large.add(id);
+      this.isLarge[id] = true;
+      return;
+    }
     this.boundsMin[0] = Math.min(this.boundsMin[0], x0);
     this.boundsMin[1] = Math.min(this.boundsMin[1], y0);
     this.boundsMin[2] = Math.min(this.boundsMin[2], z0);
@@ -357,6 +377,12 @@ public final class SpatialGrid {
     return (int) Math.floor(v / this.cellSize);
   }
 
+  /**
+   * Largest cell coordinate (by magnitude) kept in the cells; farther spheres go to the large list. At this distance
+   * a float still resolves half a cell. Keys keep 21 bits per axis, so beyond 2^20 cells, cells 2^21 apart share a
+   * list as before (see the class comment).
+   */
+  private static final int MAX_CELL = 1 << 22;
   private static final long MASK = 0x1FFFFFL; // 21 bits per axis
   private static final int BIAS = 1 << 20;
 
