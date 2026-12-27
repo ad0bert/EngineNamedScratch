@@ -41,14 +41,27 @@ import lombok.Getter;
  *
  * <p>
  * Far from the origin: the broadphase grid keeps colliders in its cells up to 4,194,304 cells on each side of the
- * origin per axis, where a cell is at least 0.5 m (about 2.2 times the average bounding radius of the dynamic bodies),
- * so at least 2,097,152 m (about 2.1e6 m). (Beyond 1,048,576 cells, cells far apart share a list; that only adds more
- * candidates to test.) A collider whose bounds reach beyond that, also one at an infinite position, is handled like a
- * collider larger than a cell: it is still simulated, it still collides with every other collider and queries near it
- * still find it, but each step tests it against every collider, so many such colliders make the step slow. Nothing
- * throws, every query returns (also a ray cast from any distance), and bodies near the origin move exactly as without
- * it. Float precision that far out is coarse (about 0.25 m at 2e6 m), so contacts there are rough, and a ray cast from
- * near the origin can miss a small collider about 1e6 m away or more; keep a game's play area well inside that range.
+ * origin per axis. A cell is about 2.2 times the average bounding radius of the dynamic bodies, but at least 0.5 m
+ * (4 m without dynamic bodies), so that is at least 2,097,152 m (about 2.1e6 m). Beyond 1,048,576 cells, cells
+ * 2,097,152 cells apart share a list; that only adds candidates to test. A collider whose bounds reach beyond the
+ * grid's range, also one at an infinite position, goes to the grid's list of colliders larger than a cell: it is
+ * still simulated, it collides with the colliders near it, and queries near it find it. It does not make the step
+ * throw, and the bodies near the origin move as without it (to within 1e-6 m).
+ *
+ * <p>
+ * Ray, sphere and capsule casts and overlap queries return without throwing from any position, also an infinite or NaN
+ * one, with any direction and length. A ray cast from farther than 1,048,576 m on any axis is clipped to the occupied
+ * cells in double precision and walks at most as many cells as those span on the three axes together. Against a
+ * collider less than half as far from the origin (largest axis) as the ray's origin, its shape tests start just
+ * before that collider, at a point on the ray found in double and rounded to float; against colliders farther out,
+ * such as those of a play area around the ray's origin, they start at the ray's origin as before. So it finds its
+ * nearest hit at the same distance as testing every collider does. From about 2.1e9 m on (2^31 m for 0.5 m cells,
+ * farther for larger ones) it tests every collider instead of walking the cells. Positions are floats, so far out
+ * they are coarse (0.125 m apart at 2e6 m, 8 m at 1e8 m): contacts there are rough, and so are the hit points and
+ * distances of queries from there. Hit distances are floats as well, so colliders closer together along the ray than
+ * the float spacing at their distance tie, and either may be returned (2 m apart from about 1.7e7 m). A ray cast from
+ * within 1,048,576 m of the origin walks the cells in float as before and may miss a small collider about 1e6 m away
+ * or more, or hit the wrong one. Keep a game's play area well inside 1e6 m.
  *
  * <p>
  * A step does not allocate once it has warmed up: collider shapes are cached and refreshed in place, narrowphase tests
@@ -1687,6 +1700,8 @@ public class PhysicsSystem implements ISystem {
     int mask = ~0;
     float inflate;
     final Narrowphase.Sphere bounds = new Narrowphase.Sphere(new Vector3f(), 0f);
+    /** Where the shape tests of a ray from far away start (see {@link #testFromNear}). */
+    final Vector3f start = new Vector3f();
     float best;
     Collider bestCollider;
     Vector3f bestNormal;
@@ -1720,6 +1735,9 @@ public class PhysicsSystem implements ISystem {
       c.refresh();
       c.cachedCenter(this.bounds.c());
       this.bounds.r = c.cachedRadius() + this.inflate;
+      if (isFar(this.origin) && testFromNear(c)) {
+        return;
+      }
       if (Narrowphase.raySphere(this.bounds, this.origin, this.dir, this.best) == null) {
         return; // cheap reject against the bounding sphere, before the (perhaps costly) filter
       }
@@ -1734,6 +1752,81 @@ public class PhysicsSystem implements ISystem {
         this.bestNormal = r.normal();
       }
     }
+
+    /**
+     * {@link #test} for a ray from farther than {@link #FAR_ORIGIN}: the shape tests run in float, which that far from
+     * the shape no longer resolves it (8 m apart at 1e8 m). So they start from the point on the ray just before the
+     * collider's bounds, found in double and rounded to float, and that distance is added back; but only if that start
+     * is less than half as far from the world origin (largest axis) as the ray's origin, so that its rounding is finer
+     * than the origin's. Otherwise (the ray's origin and the collider both far out, or the origin near or in the
+     * bounds) this returns false and the caller tests from the origin as before: float differences of nearby positions
+     * are exact. From about 1e16 m on, double can place the start metres or more off the ray (exactly on it for a ray
+     * along an axis).
+     *
+     * @return true if the collider was handled here, false to test it from the ray's origin
+     */
+    private boolean testFromNear(Collider c) {
+      final var center = this.bounds.c();
+      final double dx = this.dir.x;
+      final double dy = this.dir.y;
+      final double dz = this.dir.z;
+      // the direction is unit length only to float precision, which is metres off this far out: divide by its length
+      final double dd = dx * dx + dy * dy + dz * dz;
+      final double ox = (double) this.origin.x - center.x;
+      final double oy = (double) this.origin.y - center.y;
+      final double oz = (double) this.origin.z - center.z;
+      final double along = -(ox * dx + oy * dy + oz * dz) / dd; // the ray parameter nearest to the center
+      final double margin = this.bounds.r + 1.0;
+      final double skipped = along - margin;
+      if (!Double.isFinite(skipped) || skipped <= 0.0) {
+        return false; // starts near the collider (or at an infinite or NaN origin): test from the origin
+      }
+      // the ray's offset from the center; projecting it once more removes what rounding left along the ray, so a ray
+      // along an axis stays exact however far away it starts
+      double px = ox + dx * along;
+      double py = oy + dy * along;
+      double pz = oz + dz * along;
+      final double back = (px * dx + py * dy + pz * dz) / dd;
+      px -= dx * back;
+      py -= dy * back;
+      pz -= dz * back;
+      final double sx = center.x + px - dx * margin;
+      final double sy = center.y + py - dy * margin;
+      final double sz = center.z + pz - dz * margin;
+      final double startFar = Math.max(Math.abs(sx), Math.max(Math.abs(sy), Math.abs(sz)));
+      final var o = this.origin;
+      final float originFar = Math.max(Math.abs(o.x), Math.max(Math.abs(o.y), Math.abs(o.z)));
+      if (!(startFar < originFar * 0.5)) {
+        return false; // the start would be rounded about as coarsely as the origin: test from the origin
+      }
+      if (skipped > this.best) {
+        return true; // the bounds start beyond the nearest hit so far
+      }
+      this.start.set((float) sx, (float) sy, (float) sz);
+      final float rest = (float) (this.best - skipped);
+      if (Narrowphase.raySphere(this.bounds, this.start, this.dir, rest) == null) {
+        return true;
+      }
+      if (this.accept != null && !this.accept.test(c)) {
+        return true;
+      }
+      final var r = this.inflate > 0f ? Narrowphase.sweepSphere(c, this.start, this.dir, rest, this.inflate)
+          : Narrowphase.ray(c, this.start, this.dir, rest);
+      if (r != null) {
+        final float distance = (float) (skipped + r.distance());
+        if (distance <= this.best) {
+          this.best = distance;
+          this.bestCollider = c;
+          this.bestNormal = r.normal();
+        }
+      }
+      return true;
+    }
+  }
+
+  /** True if a ray from {@code o} counts as from far away (see {@link #FAR_ORIGIN}); false for NaN. */
+  private static boolean isFar(Vector3f o) {
+    return Math.abs(o.x) > FAR_ORIGIN || Math.abs(o.y) > FAR_ORIGIN || Math.abs(o.z) > FAR_ORIGIN;
   }
 
   /** True if the grid of the last step indexes exactly the scene's current colliders. */
@@ -1757,9 +1850,10 @@ public class PhysicsSystem implements ISystem {
 
   /**
    * Visits the grid cells along the ray in order (3D DDA) and tests their colliders, stopping once the next cell
-   * starts beyond the nearest hit. The ray is first clipped to the box of all occupied cells. A ray that enters that
-   * box from far away (see {@link #FAR_WALK_CELLS}) is walked by {@link #walkGridFar} instead, and the walk stops if
-   * the float ray parameter stops advancing, so it always ends.
+   * starts beyond the nearest hit. The ray is first clipped to the box of all occupied cells. A ray from farther than
+   * {@link #FAR_ORIGIN} on any axis, or one that enters that box from far away (see {@link #FAR_WALK_CELLS}), is
+   * handled by {@link #walkGridFar} instead, and the walk stops if the float ray parameter stops advancing, so it
+   * always ends.
    */
   private void walkGrid(RayQuery q, int stamp) {
     final var g = this.grid;
@@ -1769,6 +1863,11 @@ public class PhysicsSystem implements ISystem {
     final float size = g.cellSize();
     final var o = q.origin;
     final var d = q.dir;
+    if (isFar(o)) {
+      // the float clip below drops rays that cross the box from about 1e7 m on, so clip in double
+      walkGridFar(q, stamp);
+      return;
+    }
     // clip [0, best] to the occupied box
     float t0 = 0f;
     float t1 = q.best;
@@ -1862,13 +1961,34 @@ public class PhysicsSystem implements ISystem {
   private static final int STALLED_STEPS = 4;
 
   /**
-   * {@link #walkGrid} for a ray that enters the occupied box far from its origin: clips in double and then walks from
-   * the entry point, with ray parameters measured from there, so they stay small and keep resolving a cell however far
-   * away the origin is. The colliders are still tested against the caller's ray, as everywhere else.
+   * Rays from farther than this (in metres, on any axis) take {@link #walkGridFar}, which clips in double, and start
+   * their shape tests near each collider (see {@code RayQuery.testFromNear}). Above 1e6 m, so rays from within 1e6 m
+   * of the origin work exactly as before.
+   */
+  private static final float FAR_ORIGIN = 1 << 20;
+  /**
+   * {@link #walkGridFar} tests every collider instead of walking once the double spacing at the ray's origin or entry
+   * parameter reaches this fraction of a cell: from there the entry point is too coarse to pick the cells
+   * reliably (at 1e26 m it is off by about 1e10 m). For 0.5 m cells that is from 2^31 m (about 2.1e9 m) on.
+   */
+  private static final double FAR_RESOLUTION = 0x1p-20;
+
+  /**
+   * {@link #walkGrid} in double, for a ray from far away: clips to the occupied box in double and walks from the entry
+   * point (clamped into the box), with ray parameters measured from there, so they stay small and keep resolving a
+   * cell however far away the origin is. The walk stops once it leaves the occupied box, so it takes at most as many
+   * steps as the box is wide in cells along all three axes together. When double cannot resolve the entry point (see
+   * {@link #FAR_RESOLUTION}), every collider is tested instead, as without the grid. The colliders are still tested
+   * against the caller's ray, as everywhere else.
    */
   private void walkGridFar(RayQuery q, int stamp) {
     final var g = this.grid;
     final double size = g.cellSize();
+    final double far = Math.max(Math.abs(q.origin.x), Math.max(Math.abs(q.origin.y), Math.abs(q.origin.z)));
+    if (!(Math.ulp(far) < size * FAR_RESOLUTION)) {
+      testAll(q, stamp); // also for an infinite or NaN origin; the clip below would be as coarse as the walk
+      return;
+    }
     final double best0 = q.best;
     double t0 = 0.0;
     double t1 = best0;
@@ -1896,13 +2016,17 @@ public class PhysicsSystem implements ISystem {
         return;
       }
     }
+    if (!(Math.ulp(t0) < size * FAR_RESOLUTION)) {
+      testAll(q, stamp);
+      return;
+    }
     final double dx = q.dir.x;
     final double dy = q.dir.y;
     final double dz = q.dir.z;
-    // the entry point; parameters below are measured from here
-    final double px = q.origin.x + dx * t0;
-    final double py = q.origin.y + dy * t0;
-    final double pz = q.origin.z + dz * t0;
+    // the entry point, clamped into the box against rounding; parameters below are measured from here
+    final double px = Math.clamp(q.origin.x + dx * t0, g.minCell(0) * size, (g.maxCell(0) + 1.0) * size);
+    final double py = Math.clamp(q.origin.y + dy * t0, g.minCell(1) * size, (g.maxCell(1) + 1.0) * size);
+    final double pz = Math.clamp(q.origin.z + dz * t0, g.minCell(2) * size, (g.maxCell(2) + 1.0) * size);
     int cx = clampCell((int) Math.floor(px / size), 0);
     int cy = clampCell((int) Math.floor(py / size), 1);
     int cz = clampCell((int) Math.floor(pz / size), 2);
@@ -1916,9 +2040,18 @@ public class PhysicsSystem implements ISystem {
     double nextY = boundaryFrom(py, dy, cy, stepY, size);
     double nextZ = boundaryFrom(pz, dz, cz, stepZ, size);
     final double end = t1 - t0;
+    // every step moves one axis one cell towards the side it leaves the box on, so this many steps leave the box
+    long steps = 3L;
+    for (int a = 0; a < 3; a++) {
+      steps += (long) g.maxCell(a) - g.minCell(a) + 1L;
+    }
     double enter = 0.0;
     int stalled = 0;
-    while (enter <= q.best - t0 && enter <= end) {
+    while (enter <= q.best - t0 && enter <= end && steps-- > 0) {
+      if (cx < g.minCell(0) || cx > g.maxCell(0) || cy < g.minCell(1) || cy > g.maxCell(1) || cz < g.minCell(2)
+          || cz > g.maxCell(2)) {
+        return; // left the occupied box: no cell further along is occupied
+      }
       final var ids = g.cellAt(cx, cy, cz);
       if (ids != null) {
         for (int k = 0; k < ids.size(); k++) {
@@ -1946,6 +2079,13 @@ public class PhysicsSystem implements ISystem {
       } else {
         stalled = 0;
       }
+    }
+  }
+
+  /** Tests every collider of the grid's scene (those already tested by this query are skipped). */
+  private void testAll(RayQuery q, int stamp) {
+    for (int i = 0; i < this.colliders.size(); i++) {
+      testOnce(q, i, stamp);
     }
   }
 
@@ -2013,6 +2153,19 @@ public class PhysicsSystem implements ISystem {
   /** True if the ray of {@code q} (up to its nearest hit so far) misses the indexed bounds of collider {@code i}. */
   private boolean indexedBoundsMissRay(int i, RayQuery q) {
     final float r = this.radius[i] + LARGE_MOVE_SLACK + q.inflate;
+    if (isFar(q.origin)) {
+      // in float, a ray from about 1e7 m on would skip colliders it crosses (see walkGrid)
+      final double ox = (double) this.cx[i] - q.origin.x;
+      final double oy = (double) this.cy[i] - q.origin.y;
+      final double oz = (double) this.cz[i] - q.origin.z;
+      // the direction is unit length only to float precision, which is metres off this far out
+      final double dd = (double) q.dir.x * q.dir.x + (double) q.dir.y * q.dir.y + (double) q.dir.z * q.dir.z;
+      final double t = Math.max(0.0, Math.min(q.best, (ox * q.dir.x + oy * q.dir.y + oz * q.dir.z) / dd));
+      final double dx = ox - q.dir.x * t;
+      final double dy = oy - q.dir.y * t;
+      final double dz = oz - q.dir.z * t;
+      return dx * dx + dy * dy + dz * dz > (double) r * r;
+    }
     final float ox = this.cx[i] - q.origin.x;
     final float oy = this.cy[i] - q.origin.y;
     final float oz = this.cz[i] - q.origin.z;
