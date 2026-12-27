@@ -328,7 +328,10 @@ public class NavGrid {
    * True if walking straight from {@code a} to {@code b} on the XZ plane stays on walkable cells: {@code a} stands on
    * a floor (within a step of its height) and every cell the segment passes over, in order, has a floor within a step
    * of the last one. Exact, not sampled: a segment that cuts the corner of a cell by a hair passes over it, and one
-   * that goes through a cell corner needs the two cells beside the corner too. False if either point is not finite.
+   * that goes through a cell corner needs the two cells beside the corner too. An end exactly on a cell corner or
+   * edge counts as a point of the cell it lies in, like any other point (the cell above it in x and z), and an end
+   * exactly on the grid's far edge (x or z = the minimum + cells * cell size) as a point of the last cell. False if
+   * either point is not finite.
    */
   boolean walkableLine(Vector3f a, Vector3f b) {
     if (!finite(a) || !finite(b)) {
@@ -336,14 +339,14 @@ public class NavGrid {
     }
     final float step = this.settings.stepHeight;
     final float cs = this.settings.cellSize;
-    int cx = cellX(a.x);
-    int cz = cellZ(a.z);
+    int cx = endCellX(a.x);
+    int cz = endCellZ(a.z);
     int node = nodeAt(cx, cz, a.y, step);
     if (node < 0) {
       return false;
     }
-    final int ex = cellX(b.x);
-    final int ez = cellZ(b.z);
+    final int ex = endCellX(b.x);
+    final int ez = endCellZ(b.z);
     final float dx = b.x - a.x;
     final float dz = b.z - a.z;
     final int sx = dx > 0f ? 1 : -1;
@@ -359,7 +362,17 @@ public class NavGrid {
         return false;
       }
       final float y = this.heights[node];
-      if (Math.abs(maxX - maxZ) <= 1e-6f) {
+      if (cx == ex || cz == ez) {
+        // in b's column or row already: b lies on (or a hair from) the cell edge the segment reaches last, so the
+        // only crossing left is the other one, even where both fall on b's cell corner
+        if (cx == ex) {
+          cz += sz;
+          maxZ += deltaZ;
+        } else {
+          cx += sx;
+          maxX += deltaX;
+        }
+      } else if (Math.abs(maxX - maxZ) <= 1e-6f) {
         // through a cell corner: the cells on both sides of it count too
         if (nodeAt(cx + sx, cz, y, step) < 0 || nodeAt(cx, cz + sz, y, step) < 0) {
           return false;
@@ -392,6 +405,18 @@ public class NavGrid {
 
   private int cellZ(float z) {
     return (int) Math.floor((z - this.minZ) / this.settings.cellSize);
+  }
+
+  /** {@link #cellX}, but x exactly on the grid's far edge is in the last column (for {@link #walkableLine}). */
+  private int endCellX(float x) {
+    final int cx = cellX(x);
+    return cx == this.width && (x - this.minX) / this.settings.cellSize == this.width ? cx - 1 : cx;
+  }
+
+  /** {@link #cellZ}, but z exactly on the grid's far edge is in the last row (for {@link #walkableLine}). */
+  private int endCellZ(float z) {
+    final int cz = cellZ(z);
+    return cz == this.depth && (z - this.minZ) / this.settings.cellSize == this.depth ? cz - 1 : cz;
   }
 
   private boolean walkable(int node) {
