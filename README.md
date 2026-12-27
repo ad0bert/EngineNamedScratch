@@ -351,6 +351,20 @@ class PauseMenu implements GameState {
   `engine.addStepHook(hook)` runs code before the systems (`beforeSystems`) and after the game's update (`afterStep`)
   of every step, paused or not; networking is built on this. `engine.setTimeScale(1.01)` runs steps slightly more
   often in wall time without changing their length (clock corrections).
+- **Markers over the 3D scene** (name tags, health bars): the scene is drawn between the last two steps, at
+  `engine.interpolationAlpha()` (0 = the step before the last, 1 = the last step; it stays the same for the whole
+  frame, and is 1 without a window). Project with the same alpha in `GameState.draw` or an `Overlay`, and the marker
+  stays on its target while the camera moves:
+
+  ```java
+  float a = engine.interpolationAlpha();                     // in draw(Engine engine, UiCanvas ui, int w, int h)
+  var pos = target.transform().interpolatedWorldMatrix(a, new Matrix4f()).getTranslation(new Vector3f());
+  var view = camera.viewMatrix(a, new Matrix4f());
+  var clip = camera.projectionMatrix((float) w / h, new Matrix4f()).mul(view).transform(new Vector4f(pos, 1f));
+  if (clip.w > 0) {                                          // in front of the camera
+    ui.drawText(name, (clip.x / clip.w * 0.5f + 0.5f) * w, (0.5f - clip.y / clip.w * 0.5f) * h, 1f, 1, 1, 1, 1);
+  }
+  ```
 - **Networking** (`engine.net`, UDP, no extra libraries): the host runs a `NetServer`, players a `NetClient`; both
   are step hooks. Messages are byte arrays (build them with `BitWriter`, read with `BitReader`), sent `UNRELIABLE`
   (positions, inputs) or `RELIABLE` (in order, exactly once, split and joined when large). See
