@@ -47,6 +47,13 @@ public class CharacterController extends Component {
   // least upward part of a normal that counts as a steep slope below (sin 1 degree): a vertical wall's normal comes
   // back from a sweep with y of a few 1e-7 to 1e-6 from rounding and must not build up slide speed (#118)
   private static final float STEEP_MIN_UP = (float) Math.sin(Math.toRadians(1.0));
+  // least upward part of a wall's normal (about 0.06 degrees from vertical) for which walking always keeps skinWidth
+  // from it along the normal (#126); a vertical wall's normal comes back with y of a few 1e-7 to 1e-6
+  private static final float LEAN_MIN = 1e-3f;
+  // keepOffWall: a sweep stalls along a wall when it moves along it (|dir . n| below this) and still hits it at once
+  private static final float STALL_ALONG = 0.01f;
+  // keepOffWall: how far the ray that tells a leaning face from a box's edge starts from the contact (m)
+  private static final float FACE_PROBE = 0.02f;
   // rebuildSlide: a saved velocity less walk counts as a walk turned by an edge when (d . walk + |d|^2) is within this
   // share of |walk|^2, and as no slide when it moves away from the slope faster than this factor times what the fall
   // can explain, plus this many m/s (#118)
@@ -219,6 +226,9 @@ public class CharacterController extends Component {
   private final Vector3f steepNormal = new Vector3f();
   private final Vector3f outward = new Vector3f();
   private boolean touchedSteep;
+  // walking: the last slide ran into a wall leaning over the character, and where the stepped-up slide ended (#126)
+  private boolean overhang;
+  private final Vector3f stepped = new Vector3f();
   private boolean airMove;
   private final Matrix4f matrix = new Matrix4f();
   private Entity self;
@@ -419,7 +429,7 @@ public class CharacterController extends Component {
         this.slideWall.zero(); // left the steep slope: walking towards it again moves it there
       }
     }
-    probeGround(physics, scene, rising);
+    probeGround(physics, scene, rising, wasGrounded && !jumping);
     if (this.grounded) {
       this.slideVelocity.zero(); // landed: walks at its walk velocity again
       this.slideWall.zero();
@@ -474,9 +484,23 @@ public class CharacterController extends Component {
       }
       translate(0f, up, 0f);
     }
+    this.overhang = false;
     slide(physics, scene, this.delta.set(hx, 0f, hz), true, dt);
+    if (up > 0f && this.overhang) {
+      // stepped up, the head ran into a wall leaning over it, which stops it further out the higher it is: walk
+      // without the step, unless that gets less far (a step up under a slanted roof) (#126)
+      this.stepped.set(this.a);
+      translate(this.start.x - this.a.x, this.start.y - this.a.y, this.start.z - this.a.z);
+      slide(physics, scene, this.delta.set(hx, 0f, hz), true, dt);
+      final float flat = horizontalDistanceSquared(this.a, this.start);
+      if (flat + 1e-8f >= horizontalDistanceSquared(this.stepped, this.start)) {
+        up = 0f;
+      } else {
+        translate(this.stepped.x - this.a.x, this.stepped.y - this.a.y, this.stepped.z - this.a.z);
+      }
+    }
     final float down = up + this.snapDistance + this.skinWidth;
-    if (sweep(physics, scene, this.dir.set(0f, -1f, 0f), down) && walkableHit(physics, scene)) {
+    if (groundBelow(physics, scene, down)) {
       translate(0f, -Math.max(0f, this.cast.best - this.skinWidth), 0f);
       return;
     }
@@ -487,6 +511,28 @@ public class CharacterController extends Component {
       return;
     }
     translate(0f, -up, 0f); // walked off a ledge: back to the height it was at, and fall from there
+  }
+
+  /**
+   * Walking: sweeps down by {@code distance} and returns whether it hit walkable ground. If a wall is hit first because
+   * the capsule is closer than skinWidth to it (stepping down beside a wall that leans away, or touching a vertical one),
+   * moves out to skinWidth from the wall ({@link #keepOffWall}) and sweeps again (#126).
+   */
+  private boolean groundBelow(PhysicsSystem physics, Scene scene, float distance) {
+    if (sweep(physics, scene, this.dir.set(0f, -1f, 0f), distance) && walkableHit(physics, scene)) {
+      return true;
+    }
+    final var hit = this.cast.bestCollider;
+    if (hit == null) {
+      return false;
+    }
+    final var n = this.normal.set(this.cast.bestNormal);
+    if (!keepOffWall(physics, scene, hit, n, this.cast.best * Math.max(0f, n.y),
+        this.cast.best < this.skinWidth && Math.abs(n.y) < STALL_ALONG)) {
+      // the hit is left in cast for the caller
+      return false;
+    }
+    return sweep(physics, scene, this.dir.set(0f, -1f, 0f), distance) && walkableHit(physics, scene);
   }
 
   /** Moves down onto walkable ground up to {@code distance} below, if there is any. */
@@ -500,15 +546,17 @@ public class CharacterController extends Component {
   /**
    * Looks just below the capsule for walkable ground, unless it was {@code rising} before this step's move. Whether
    * it rises is decided before the slide, not after it: landing on a slope while walking up it leaves a velocity
-   * pointing up the slope, and that is a landing, not a take-off (#110).
+   * pointing up the slope, and that is a landing, not a take-off (#110). {@code walking}: it walked on the ground in
+   * this step.
    */
-  private void probeGround(PhysicsSystem physics, Scene scene, boolean rising) {
+  private void probeGround(PhysicsSystem physics, Scene scene, boolean rising, boolean walking) {
     if (rising) {
       this.ground = null; // going up: not standing on anything
       return;
     }
-    if (sweep(physics, scene, this.dir.set(0f, -1f, 0f), 2f * this.skinWidth)
-        && walkableHit(physics, scene)) {
+    final boolean found = walking ? groundBelow(physics, scene, 2f * this.skinWidth)
+        : sweep(physics, scene, this.dir.set(0f, -1f, 0f), 2f * this.skinWidth) && walkableHit(physics, scene);
+    if (found) {
       this.grounded = true;
       this.ground = this.cast.bestCollider;
       this.groundNormal.set(this.cast.bestNormal);
@@ -551,7 +599,18 @@ public class CharacterController extends Component {
       if (dt > 0f) {
         push(hit, n, dt);
       }
-      if (steepAsWalls && !walkable(n) && n.y > 0f) {
+      if (steepAsWalls && !walkable(n) && n.y >= -0.7f) {
+        // walking on the ground into a wall: keep skinWidth from it along its normal (#126)
+        keepOffWall(physics, scene, hit, n, (approachGap - travel) * Math.max(0f, -this.dir.dot(n)),
+            approachGap < this.skinWidth && Math.abs(this.dir.dot(n)) < STALL_ALONG);
+      }
+      // walking on the ground, a wall, steep slope or overhang (not a ceiling) blocks only horizontally: climbing a steep
+      // slope is not walking, and sliding down along a wall that leans over the character pushed it into the floor
+      // until it stuck in the crease (#126)
+      if (steepAsWalls && !walkable(n) && n.y >= -0.7f && n.y != 0f) {
+        if (n.y <= -LEAN_MIN) {
+          this.overhang = true;
+        }
         n.y = 0f;
         if (n.lengthSquared() < 1e-8f) {
           return;
@@ -637,6 +696,68 @@ public class CharacterController extends Component {
       d = Math.min(d, Math.max(0f, this.cast.best - this.skinWidth));
     }
     translate(this.outward.x * d, 0f, this.outward.z * d);
+  }
+
+  /**
+   * Walking on the ground: if the last sweep hit {@code hit} on the face of a wall (normal {@code n}), moves the capsule
+   * horizontally out of it until it is {@link #skinWidth} from it again, {@code gap} being how far it is now; returns
+   * whether it did (#126).
+   *
+   * <ul>
+   * <li>A wall that leans away from the character ({@code n} looks up): always when closer than skinWidth. A sweep stops
+   * skinWidth short of the wall along its direction, so a slanted approach leaves the capsule only
+   * {@code skinWidth * cos(angle)} from it, and stepping down beside it brings the capsule closer still: then the sweeps
+   * along it and the ground probe hit the wall, and the character stops or loses the ground. Not the edge of a box,
+   * which touches the capsule with a tilted normal too: a short horizontal ray at the contact, moved a little towards
+   * the capsule's axis, must hit a face that leans.</li>
+   * <li>A vertical wall or one leaning towards the character: only when the sweep {@code stalled} along it (it moved
+   * along the wall and still hit it closer than skinWidth, so it did not move at all), as it does starting the step
+   * touching the wall. Otherwise the sweeps along it do not close in on it, and walking into a wall that leans towards
+   * the character must still stop where it did: stepping up under it leaves the head close to it, and pushing it out
+   * there and stepping down again would move the character a little further out every step.</li>
+   * <li>Other characters are not walls.</li>
+   * </ul>
+   */
+  private boolean keepOffWall(PhysicsSystem physics, Scene scene, Collider hit, Vector3f n, float gap,
+      boolean stalled) {
+    if (gap >= this.skinWidth || isCharacter(hit) || this.wall.set(n.x, 0f, n.z).lengthSquared() <= 1e-8f) {
+      return false;
+    }
+    if (n.y < LEAN_MIN) {
+      if (!stalled) {
+        return false;
+      }
+      this.wall.normalize();
+      keepSkin(physics, scene, n, gap);
+      return true;
+    }
+    this.wall.normalize();
+    final var p = this.cast.bestPoint;
+    float y = p.y;
+    if (p.y < this.a.y) {
+      y = Math.min(this.a.y, p.y + FACE_PROBE);
+    } else if (p.y > this.b.y) {
+      y = Math.max(this.b.y, p.y - FACE_PROBE);
+    }
+    this.probeOrigin.set(p.x, y, p.z).fma(FACE_PROBE, this.wall);
+    final var face = physics.raycast(scene, this.probeOrigin, this.outward.set(this.wall).negate(), 3f * FACE_PROBE,
+        this.blocks);
+    if (face.isEmpty() || face.get().collider() != hit || face.get().normal().y < LEAN_MIN
+        || walkable(face.get().normal())) {
+      return false;
+    }
+    keepSkin(physics, scene, n, gap);
+    return true;
+  }
+
+  private static float horizontalDistanceSquared(Vector3f p, Vector3f q) {
+    final float dx = p.x - q.x;
+    final float dz = p.z - q.z;
+    return dx * dx + dz * dz;
+  }
+
+  private static boolean isCharacter(Collider c) {
+    return c.entity() != null && c.entity().has(CharacterController.class);
   }
 
   /**
