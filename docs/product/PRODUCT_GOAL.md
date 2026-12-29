@@ -20,7 +20,10 @@ Linux.
      `restore` (#124), agents meeting head-on in passages two capsules wide (#119), and physics robustness: far
      bodies (#129), unlimited ray casts hitting capsules and cylinders they only pass near (#141, first), and one
      NaN body spreading to others (#132).
-  2. Parked: capsule agents freezing next to a wall on a detour (#80), leaving a group that shut an agent in (#85),
+  2. Their follow-ups, found by QA: sphere and capsule casts with an unlimited distance missing colliders (#145,
+     first), invalid rigidbody masses and reset bodies drawn non-finite (#146), two character controllers stopping
+     side by side between walls (#147).
+  3. Parked: capsule agents freezing next to a wall on a detour (#80), leaving a group that shut an agent in (#85),
      the stair-side hop (#86).
 - [ ] Close the gaps a game built on the engine (a 3D platformer, issues #90-#108) ran into, small and general first:
   1. Small API gaps: the frame's interpolation factor for HUD markers (#135, from #133), wall and ceiling contact
