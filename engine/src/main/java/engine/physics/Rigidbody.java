@@ -58,6 +58,13 @@ public class Rigidbody extends Component {
   final Quaternionf sleepRotation = new Quaternionf();
   boolean touchedThisStep;
 
+  // containment of non-finite state (see PhysicsSystem): the last finite local pose
+  final Vector3f finitePosition = new Vector3f();
+  final Quaternionf finiteRotation = new Quaternionf();
+  boolean hasFinitePose;
+  boolean resetThisStep;
+  boolean nonFiniteWarned;
+
   // solver data, refreshed once per step (see PhysicsSystem#prepare)
   final Matrix3f invInertiaWorld = new Matrix3f();
   final Matrix3f inertiaWorld = new Matrix3f();

@@ -9,6 +9,8 @@ import java.util.function.Predicate;
 import org.joml.Matrix3f;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import engine.ecs.Entity;
 import engine.ecs.ISystem;
@@ -64,10 +66,20 @@ import lombok.Getter;
  * or more, or hit the wrong one. Keep a game's play area well inside 1e6 m.
  *
  * <p>
+ * A body whose position, rotation, velocity or angular velocity is not finite (NaN or infinite, set by game code or
+ * reached in a step) is put back to its last finite position and rotation with zero linear and angular velocity, and
+ * is simulated on from there; the first time this happens to a body, one warning naming its entity is logged. The
+ * check runs at the start of a step, after integration and after the solver, so the broken values never reach the
+ * broadphase, the next step or the other bodies. A body that was never finite (created at a NaN or infinite position)
+ * gets 0 for each NaN coordinate, the largest float of the same sign for each infinite one (so it stays a far body,
+ * see above) and the identity rotation if its rotation is not finite. Joints are not reset.
+ *
+ * <p>
  * A step does not allocate once it has warmed up: collider shapes are cached and refreshed in place, narrowphase tests
  * fill a reused contact, pairs are pooled and the pair bookkeeping uses primitive hash tables.
  */
 public class PhysicsSystem implements ISystem {
+  private static final Logger log = LoggerFactory.getLogger(PhysicsSystem.class);
   private static final float SLOP = 0.005f;
   private static final float CORRECTION_PERCENT = 0.8f;
   /** Approach speeds below this do not bounce; avoids endless micro-bounces of resting bodies. */
@@ -252,7 +264,14 @@ public class PhysicsSystem implements ISystem {
     final var bodies = scene.components(Rigidbody.class);
     final var colliders = scene.components(Collider.class);
     for (int i = 0; i < bodies.size(); i++) {
-      bodies.get(i).touchedThisStep = false;
+      final var b = bodies.get(i);
+      b.touchedThisStep = false;
+      b.resetThisStep = false;
+      if (isFinite(b)) { // also catches a teleport by game code
+        rememberFinitePose(b);
+      } else {
+        resetNonFinite(b);
+      }
     }
     // characters move first, against the world as the last step left it; bodies then see them as moved colliders
     final var characters = scene.components(CharacterController.class);
@@ -388,10 +407,16 @@ public class PhysicsSystem implements ISystem {
     for (int i = 0; i < this.activeJoints.size(); i++) {
       this.activeJoints.get(i).finish();
     }
+    for (int i = 0; i < bodies.size(); i++) {
+      final var b = bodies.get(i);
+      if (!isFinite(b)) {
+        resetNonFinite(b);
+      }
+    }
     if (this.warmStarting) {
       for (int i = 0; i < this.solvable.size(); i++) {
         final var p = this.solvable.get(i);
-        if (p.count > 0) {
+        if (p.count > 0 && !wasReset(p.ra) && !wasReset(p.rb)) { // impulses of a reset body may be broken
           if (p.central) { // cached per point: split evenly, summed again when warm starting
             for (int k = 0; k < p.count; k++) {
               p.jt1[k] = p.centralT1 / p.count;
@@ -405,6 +430,9 @@ public class PhysicsSystem implements ISystem {
 
     updateSleep(bodies, joints, dt);
     sendEvents();
+    for (int i = 0; i < bodies.size(); i++) {
+      rememberFinitePose(bodies.get(i)); // all finite by now
+    }
 
     int sleeping = 0;
     for (int i = 0; i < bodies.size(); i++) {
@@ -417,6 +445,59 @@ public class PhysicsSystem implements ISystem {
     this.stats.sleepingBodies = sleeping;
     this.stats.candidatePairs = pairs.size();
     this.stats.contacts = contacts;
+  }
+
+  /** True if the body's position, rotation, velocity and angular velocity are all finite. */
+  private static boolean isFinite(Rigidbody b) {
+    final var t = b.entity().transform();
+    return t.position().isFinite() && t.rotation().isFinite() && b.velocity.isFinite()
+        && b.angularVelocity.isFinite();
+  }
+
+  private static void rememberFinitePose(Rigidbody b) {
+    final var t = b.entity().transform();
+    b.finitePosition.set(t.position());
+    b.finiteRotation.set(t.rotation());
+    b.hasFinitePose = true;
+  }
+
+  /** NaN to 0, an infinity to the largest float of its sign. */
+  private static float finiteOrClamped(float v) {
+    return Float.isNaN(v) ? 0f : Math.clamp(v, -Float.MAX_VALUE, Float.MAX_VALUE);
+  }
+
+  private static boolean wasReset(Rigidbody r) {
+    return r != null && r.resetThisStep;
+  }
+
+  /**
+   * Puts a body with a NaN or infinite position, rotation or velocity back to its last finite pose, at rest, so the
+   * broken values cannot reach other bodies; warns once per body.
+   */
+  private static void resetNonFinite(Rigidbody b) {
+    final var e = b.entity();
+    final var t = e.transform();
+    if (b.hasFinitePose) {
+      t.position().set(b.finitePosition);
+      t.rotation().set(b.finiteRotation);
+    } else {
+      final var p = t.position();
+      p.set(finiteOrClamped(p.x), finiteOrClamped(p.y), finiteOrClamped(p.z));
+      if (!t.rotation().isFinite()) {
+        t.rotation().identity();
+      }
+    }
+    b.velocity.zero();
+    b.angularVelocity.zero();
+    b.hasLastPosition = false; // a kinematic body estimates its motion afresh
+    b.wakeUp();
+    b.resetThisStep = true;
+    refreshColliders(e);
+    if (!b.nonFiniteWarned) {
+      b.nonFiniteWarned = true;
+      log.warn("{}: physics body became non-finite (NaN or infinite position, rotation or velocity); it was put back"
+          + " to its last finite position at rest", e);
+    }
   }
 
   private static void touch(Rigidbody r) {
@@ -541,6 +622,9 @@ public class PhysicsSystem implements ISystem {
         t.translateWorld(this.tmp);
         if (!b.lockRotation) {
           turn(b, t, dt);
+        }
+        if (!isFinite(b)) { // before the broadphase sees it
+          resetNonFinite(b);
         }
       }
     }
