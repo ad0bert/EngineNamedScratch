@@ -228,6 +228,7 @@ public class CylinderCollider extends Collider {
       return new Narrowphase.RayResult(0f, new Vector3f(d).negate()); // started inside
     }
     float best = Float.MAX_VALUE;
+    boolean found = false; // tracked apart from best: an unlimited maxDistance is Float.MAX_VALUE itself
     final var normal = new Vector3f();
     final float a = drx * drx + dry * dry + drz * drz;
     if (a > 1e-12f) {
@@ -238,6 +239,7 @@ public class CylinderCollider extends Collider {
         final float t = (-b - (float) Math.sqrt(disc)) / a;
         if (t >= 0f && Math.abs(oa + t * da) <= s.h) {
           best = t;
+          found = true;
           normal.set(orx + t * drx, ory + t * dry, orz + t * drz).normalize();
         }
       }
@@ -253,10 +255,11 @@ public class CylinderCollider extends Collider {
         final float pz = orz + t * drz;
         if (px * px + py * py + pz * pz <= s.r * s.r) {
           best = t;
+          found = true;
           normal.set(s.u).mul(end);
         }
       }
     }
-    return best <= maxDistance ? new Narrowphase.RayResult(best, normal) : null;
+    return found && best <= maxDistance ? new Narrowphase.RayResult(best, normal) : null;
   }
 }

@@ -643,6 +643,7 @@ final class ShapeTests {
     final float rdoa = d.dot(oa);
     final float oaoa = oa.dot(oa);
     float best = Float.MAX_VALUE;
+    boolean found = false; // tracked apart from best: an unlimited maxDistance is Float.MAX_VALUE itself
     final float a = baba - bard * bard;
     if (a > 1e-9f) {
       final float b = baba * rdoa - baoa * bard;
@@ -653,6 +654,7 @@ final class ShapeTests {
         final float y = baoa + t * bard;
         if (t >= 0f && y > 0f && y < baba) {
           best = t;
+          found = true;
         }
       }
     }
@@ -666,10 +668,11 @@ final class ShapeTests {
         final float t = -b - (float) Math.sqrt(h);
         if (t >= 0f && t < best) {
           best = t;
+          found = true;
         }
       }
     }
-    if (best > maxDistance) {
+    if (!found || best > maxDistance) {
       return null;
     }
     final var hit = new Vector3f(o).fma(best, d);
