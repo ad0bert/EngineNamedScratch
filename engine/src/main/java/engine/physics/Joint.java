@@ -134,6 +134,11 @@ public abstract class Joint extends Component {
   /** One round of the solver. */
   abstract void solve();
 
+  /** Forgets the impulses kept for warm starting the next step (they may be NaN after a body was reset). */
+  void clearImpulses() {
+    this.stepImpulse = 0f;
+  }
+
   /** True if a motor would turn the bodies now; wakes them when they sleep. */
   boolean drives() {
     return false;
@@ -323,6 +328,12 @@ public abstract class Joint extends Component {
         }
       }
       j.applyAngular(this.axis, this.impulse);
+    }
+
+    /** Forgets the kept impulse; the row starts fresh. */
+    void clear() {
+      this.impulse = 0f;
+      this.active = false;
     }
 
     void solve(Joint j) {

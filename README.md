@@ -690,7 +690,9 @@ and movement, lag compensation and security, and `docs/design/networking.md` for
   with `PhysicsSystem.solid(mask)`), `Camera.viewRay` for picking. A body that becomes NaN or infinite (position,
   rotation or velocity, set by game code or reached in a step) is put back to its last finite position and rotation
   at rest and simulated on from there, with one logged warning naming its entity, so it cannot spread NaN to other
-  bodies.
+  bodies. Values written from a collision event receiver are caught at the start of the next step; the impulses a
+  joint keeps for the next step are cleared when one of its bodies is reset. A body created at a NaN or infinite
+  position gets 0 for NaN and the largest float for an infinity.
 - **Characters:** `CharacterController` walks a capsule by sweeping it (collide and slide, creases, step up ledges,
   slope limit, ground snapping down slopes and steps, jumps with coyote time, ceilings, slides down slopes too steep
   to stand on in the air at the same speed at any frame rate), rides moving and turning

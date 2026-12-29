@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
@@ -21,6 +22,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import engine.ecs.Entity;
 import engine.ecs.Scene;
+import engine.messaging.MessageQueue;
 import engine.messaging.MessageService;
 
 /**
@@ -179,6 +181,127 @@ class NonFiniteBodyTest {
     assertTrue(e.transform().rotation().equals(new Quaternionf(), 1e-6f));
     assertTrue(finite(far));
     assertEquals(-Float.MAX_VALUE, far.transform().position().x); // still a far body
+    final var warnings = this.logged.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+    assertEquals(2, warnings.size(), warnings.toString());
+    assertTrue(warnings.stream().allMatch(w -> w.contains("never finite") && !w.contains("last finite")),
+        warnings.toString());
+  }
+
+  // ---- broken by game code inside a step (rework of #132 after QA round 1) ----
+
+  /**
+   * A collision event receiver runs inside {@link PhysicsSystem#update}: NaN it writes into a body must not become the
+   * body's "last finite pose". The body is put back at the start of the next step and lands; nothing else breaks.
+   */
+  @Test
+  void nanWrittenByACollisionReceiverIsPutBackInTheNextStep() {
+    final List<Consumer<Rigidbody>> corruptions = List.of(
+        rb -> rb.entity().transform().position().set(Float.NaN, Float.NaN, Float.NaN),
+        rb -> rb.entity().transform().rotation().lookAlong(new Vector3f(), new Vector3f(0f, 1f, 0f)), // zero dir: NaN
+        rb -> rb.velocity.set(new Vector3f().normalize().mul(5f)), // zero-length knockback: NaN
+        rb -> {
+          rb.entity().transform().position().set(Float.NaN, Float.NaN, Float.NaN);
+          rb.entity().transform().rotation().set(Float.NaN, Float.NaN, Float.NaN, Float.NaN);
+          rb.velocity.set(Float.NaN, Float.NaN, Float.NaN);
+        });
+    for (int c = 0; c < corruptions.size(); c++) {
+      this.logged.list.clear();
+      final var messages = new MessageService();
+      final var physics = new PhysicsSystem(messages);
+      final var scene = new Scene();
+      floor(scene, 50f);
+      final var bad = body(scene, "bad", new BoxCollider(0.5f, 0.5f, 0.5f), 0f, 3f, 0f);
+      final var neighbour = body(scene, "neighbour", new BoxCollider(0.5f, 0.5f, 0.5f), 0.3f, 6f, 0.2f);
+      final var crate = body(scene, "crate", new BoxCollider(0.5f, 0.5f, 0.5f), 25f, 0.5f, 0f);
+      scene.flush();
+      final var corrupt = corruptions.get(c);
+      final int[] brokenAt = { -1 };
+      final int[] step = { 0 };
+      messages.register(m -> {
+        final var ev = (CollisionEvent) m.getPayload();
+        if (brokenAt[0] < 0 && ev.started() && (ev.a() == bad || ev.b() == bad)) {
+          brokenAt[0] = step[0];
+          corrupt.accept(bad.get(Rigidbody.class));
+        }
+      }, MessageQueue.COLLISION);
+      for (step[0] = 1; step[0] <= 300; step[0]++) {
+        physics.update(scene, DT);
+        final int s = step[0];
+        assertTrue(finite(neighbour) && finite(crate), "corruption " + c + ": others finite at step " + s);
+        if (brokenAt[0] >= 0 && s > brokenAt[0]) {
+          assertTrue(finite(bad), "corruption " + c + ": put back by the end of step " + s);
+        }
+      }
+      assertTrue(brokenAt[0] > 0, "the receiver ran");
+      assertEquals(0.5f, bad.transform().position().y, 0.05f, "corruption " + c + ": landed");
+      assertTrue(crate.transform().position().distance(25f, 0.5f, 0f) < 0.01f, crate.transform().position().toString());
+      final var warnings = this.logged.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+      assertEquals(1, warnings.size(), "corruption " + c + ": " + warnings);
+      assertTrue(warnings.get(0).contains("bad") && warnings.get(0).contains("last finite position"),
+          warnings.get(0));
+    }
+  }
+
+  /**
+   * Two links hanging from the world, joined by joints made by {@code joint(body, connected, worldPoint)}; link B's
+   * mass is broken for two steps (NaN breaks the joint impulse, a tiny mass gives an infinite inverse mass). Once
+   * the mass is fixed, the chain must swing on (not be held still by a NaN impulse the joint warm-starts every step).
+   */
+  private static void brokenMassInAChain(Function<Entity[], Joint> joint, float badMass) {
+    final var physics = new PhysicsSystem(new MessageService());
+    final var scene = new Scene();
+    floor(scene, 50f);
+    final var a = body(scene, "linkA", new BoxCollider(0.5f, 0.1f, 0.1f), 1f, 4f, 0f);
+    final var b = body(scene, "linkB", new BoxCollider(0.5f, 0.1f, 0.1f), 2.2f, 4f, 0f);
+    final var ja = joint.apply(new Entity[] { a, null });
+    final var jb = joint.apply(new Entity[] { b, a });
+    scene.flush();
+    for (int s = 0; s < 50; s++) {
+      physics.update(scene, DT);
+    }
+    final var rb = b.get(Rigidbody.class);
+    rb.mass = badMass;
+    physics.update(scene, DT);
+    physics.update(scene, DT);
+    rb.mass = 1f;
+    final var previous = new Vector3f(a.transform().position());
+    int still = 0;
+    for (int s = 0; s < 120; s++) {
+      physics.update(scene, DT);
+      assertTrue(finite(a) && finite(b), "mass " + badMass + ": finite at step " + s);
+      if (a.transform().position().equals(previous)) {
+        still++;
+      }
+      previous.set(a.transform().position());
+    }
+    assertTrue(still < 5, "mass " + badMass + ": link A held still in " + still + " of 120 steps");
+    assertTrue(ja.isEnabled() && jb.isEnabled());
+  }
+
+  @Test
+  void aJointAttachedToAResetBodyForgetsItsBrokenImpulse() {
+    for (final float badMass : new float[] { Float.NaN, 1e-40f }) {
+      brokenMassInAChain(ab -> { // anchors at the left end of each link
+        final var j = ab[0].add(new BallJoint());
+        j.connected = ab[1];
+        j.setWorldAnchor(ab[0].transform().position().add(-0.6f, 0f, 0f, new Vector3f()));
+        return j;
+      }, badMass);
+      brokenMassInAChain(ab -> {
+        final var j = ab[0].add(new HingeJoint());
+        j.connected = ab[1];
+        j.setWorldAnchor(ab[0].transform().position().add(-0.6f, 0f, 0f, new Vector3f()));
+        j.setWorldAxis(new Vector3f(0f, 0f, 1f));
+        return j;
+      }, badMass);
+      brokenMassInAChain(ab -> { // a rod from the link's centre to the last link's centre (or 1.2 m left of it)
+        final var j = ab[0].add(new DistanceJoint(1.2f, 1.2f));
+        j.connected = ab[1];
+        final var p = ab[0].transform().position();
+        j.setWorldAnchors(p, ab[1] != null ? ab[1].transform().position() : p.add(-1.2f, 0f, 0f, new Vector3f()));
+        return j;
+      }, badMass);
+    }
   }
 
   @Test
@@ -311,5 +434,47 @@ class NonFiniteBodyTest {
       assertTrue(finite(needle), "the needle is reset if it breaks, step " + s);
     }
     assertTrue(crate.transform().position().distance(25f, 0.5f, 0f) < 0.01f, crate.transform().position().toString());
+  }
+
+  /**
+   * A smaller version of QA's Crowd132 (#132): 60 needles from the same distribution (seed 11) dropped among 100
+   * crates. Without containment a broken needle spreads NaN to the crates it touches (171 non-finite crate
+   * observations from step 129 on before #132); with it no crate ever sees a broken value.
+   */
+  @Test
+  void needlesDroppedAmongCratesNeverBreakACrate() {
+    final var rnd = new Random(11);
+    final var physics = new PhysicsSystem(new MessageService());
+    final var scene = new Scene();
+    final var floor = new Entity("floor");
+    floor.transform().position().set(0f, -0.5f, 0f);
+    floor.add(new BoxCollider(80f, 0.5f, 80f));
+    scene.add(floor);
+    final List<Entity> needles = new ArrayList<>();
+    for (int t = 0; t < 60; t++) {
+      final float len = (float) Math.pow(10, -1 + 2 * rnd.nextDouble());
+      final float width = (float) (Math.pow(10, -4 + 2 * rnd.nextDouble()) * len);
+      final var rotation = new Quaternionf().rotateAxis((float) (rnd.nextDouble() * 2 * Math.PI),
+          new Vector3f(rnd.nextFloat() - .5f, rnd.nextFloat() - .5f, rnd.nextFloat() - .5f).normalize());
+      final var n = body(scene, "needle" + t, new BoxCollider(len / 2, width / 2, width / 2), (t % 8 - 4) * 2.5f,
+          4f + t / 8, (t / 8 - 4) * 2.5f);
+      n.transform().rotation().set(rotation);
+      needles.add(n);
+    }
+    final List<Entity> crates = new ArrayList<>();
+    for (int i = 0; i < 100; i++) {
+      crates.add(body(scene, "crate" + i, new BoxCollider(0.5f, 0.5f, 0.5f), (i % 20 - 10) * 1.6f, 0.5f,
+          (i / 20 % 5 - 2.5f) * 1.6f * 3));
+    }
+    scene.flush();
+    for (int s = 0; s < 300; s++) {
+      physics.update(scene, DT);
+      for (final var c : crates) {
+        assertTrue(finite(c), c.name() + " finite at step " + s);
+      }
+      for (final var n : needles) {
+        assertTrue(finite(n), n.name() + " put back by the end of step " + s);
+      }
+    }
   }
 }
