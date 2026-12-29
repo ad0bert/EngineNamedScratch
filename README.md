@@ -913,8 +913,14 @@ or `engine.audio().play(clip, position)` for one-shots. Animation: `entity.add(n
   Baking is synchronous and costs about a millisecond per 40 cells (about 1.5 s for the demo's 240 x 260 cells over
   the field and the hills, the first bake of the run in the cloud container). Agent avoidance is local steering among
   agents only (not dynamic bodies or the player): two agents meeting head-on in a passage they cannot pass in
-  (with controllers, one 1.2 m wide) give way, one backing out along the other's way to room beside it, but a passage
-  with no room within 15 m behind both, or a stream from the other side for over ten times `stuckTime`, still blocks,
+  (with controllers, one 1.2 m wide) give way, one backing out along the other's way to room beside it (if its way
+  out is blocked, the other gives way instead), and two controller agents wedged side by side at its mouth let one in
+  first. A passage still blocks in these cases: no room within 15 m behind both (a passage over about 30 m long); a
+  stream from the other side for over ten times `stuckTime`; dense crowds queued at both ends (with controllers, 100
+  agents pushing both ways through a 1.2 m slot mostly stay stuck); an agent standing in it (stopped, disabled,
+  arrived or without a destination) where the others cannot pass it; two agents that both have `avoidOthers` off; and
+  a controller capsule that walks along a wall exactly its radius away can stop against it (a `CharacterController`
+  issue: with 0.4 m cells, a slot whose wall is on a cell edge 0.3 m from a cell centre). Also,
   a spot taken by an agent that is not gathered there (one sent elsewhere, or with no
   destination) is still out of reach, agents meeting at a point gather in arrival order rather than in a formation,
   and a dense crowd may wait or re-plan rather than flow. A gathered group keeps counting as gathered when the agent
