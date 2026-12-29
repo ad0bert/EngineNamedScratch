@@ -168,6 +168,15 @@ public class BallJoint extends Joint {
     this.stepImpulse = this.accumulated.length();
   }
 
+  @Override
+  void clearImpulses() {
+    super.clearImpulses();
+    this.accumulated.zero();
+    this.coneRow.clear();
+    this.lowerTwistRow.clear();
+    this.upperTwistRow.clear();
+  }
+
   /** Current angle between the two axes (rad). */
   public float swingAngle() {
     rotations();

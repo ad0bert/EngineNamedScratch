@@ -118,6 +118,17 @@ public class HingeJoint extends Joint {
   }
 
   @Override
+  void clearImpulses() {
+    super.clearImpulses();
+    this.pointImpulse.zero();
+    this.rowImpulse[0] = 0f;
+    this.rowImpulse[1] = 0f;
+    this.motorImpulse = 0f;
+    this.lowerRow.clear();
+    this.upperRow.clear();
+  }
+
+  @Override
   void prepare(float dt) {
     pointMatrix(this.pointInverse).invert();
     applyLinear(this.pointImpulse);

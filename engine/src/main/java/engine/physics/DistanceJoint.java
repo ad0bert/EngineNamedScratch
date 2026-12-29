@@ -50,6 +50,12 @@ public class DistanceJoint extends Joint {
     applyLinear(this.impulse.set(this.axis).mul(this.accumulated));
   }
 
+  @Override
+  void clearImpulses() {
+    super.clearImpulses();
+    this.accumulated = 0f;
+  }
+
   /** Moves the bodies so the distance is back within the range. */
   @Override
   void correctPositions(PhysicsSystem physics) {
