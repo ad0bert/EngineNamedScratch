@@ -145,4 +145,42 @@ class NavShutOutTest {
     assertTrue(off(late, SX, SZ) <= 1.4f + 1e-3f, "it arrived " + off(late, SX, SZ) + " m from its spot");
     assertTrue(late.plans <= 12, "it planned " + late.plans + " times");
   }
+
+  /**
+   * The "blocked by each other" rule of #117 (#84; QA on PR #117 found it untested, #119): there is a way in to its
+   * spot, but others keep it from getting through; once stuck for twice {@code stuckTime} next to a neighbour nearer
+   * the spot it joins them (within 1.4 m). Without that rule it stays outside, about 1.5 m from its spot, for ever.
+   */
+  @Test
+  void anAgentKeptFromAGapNextToItsSpotJoinsItsNeighboursAfterTwiceStuckTime() {
+    openFloor();
+    // all spots 0.8 m round its spot taken but the one along +x: between the two agents beside that one there is a
+    // gap 1.0 m wide, a way in (the spot is not shut in). An agent at a spot 1.6 m from its own (not packed next to
+    // it) stands in front of that gap, 0.53 m from each of them: narrower than the late agent, which cannot get in
+    for (int i = -1; i <= 1; i++) {
+      for (int k = -1; k <= 1; k++) {
+        if ((i != 0 || k != 0) && (i != 1 || k != 0)) {
+          arrived(SX + i * 0.8f, SZ + k * 0.8f);
+        }
+      }
+    }
+    arrived(SX + 1.6f, SZ);
+    run(0.5);
+    final var late = agent(SX + 3.5f, SZ + 0.5f);
+    late.stuckTime = 2f;
+    late.setDestination(new Vector3f(SX, 0f, SZ));
+    double at = -1.0;
+    this.scene.flush();
+    for (int s = 0; s < Math.round(30.0 / DT) && at < 0.0; s++) {
+      this.components.update(this.scene, DT);
+      if (late.hasArrived()) {
+        at = s * DT;
+      }
+    }
+    assertTrue(late.hasArrived(), "the late agent has not arrived, " + off(late, SX, SZ) + " m from its spot");
+    // the rule waits for twice stuckTime without progress (the rules for a taken or shut-in spot wait stuckTime)
+    assertTrue(at >= 2f * late.stuckTime, "it arrived after " + at + " s, before it was stuck for 2 x stuckTime");
+    assertTrue(off(late, SX, SZ) <= 1.4f + 1e-3f, "it arrived " + off(late, SX, SZ) + " m from its spot");
+    assertTrue(late.plans <= 12, "it planned " + late.plans + " times");
+  }
 }

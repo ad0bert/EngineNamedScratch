@@ -3,6 +3,7 @@ package engine.navigation;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.joml.Vector3f;
 
@@ -85,6 +86,22 @@ import engine.physics.CharacterController;
  * group behind it in turn (one more level). It stays arrived ({@link #hasArrived()} stays true,
  * {@link #hasDestination()} false), plans no path and stays where it stepped to. A group never moves for newcomers or
  * agents passing by, and an agent without {@link #avoidOthers} never makes room.
+ *
+ * <p>
+ * Two walking agents whose paths go opposite ways and that meet head-on where they cannot get past each other (a
+ * passage two capsules wide: with character controllers, whose skins keep their capsules apart, a slot 1.2 m wide for
+ * radius 0.3 m) do not stand face to face: once one of them has made no progress for half of {@link #stuckTime}, one
+ * gives way (#119). It is the one with the shorter way to a place beside the other's way, clear of it by both radii,
+ * 0.1 m and a controller's skin, with room for a capsule all round (on a tie the agent made later): it walks there,
+ * backing out along the other's way from where it stands (up to 15 m back, out of the passage), and waits until that
+ * agent, and those coming after it along that way, have passed (at most ten times {@link #stuckTime}), then plans its
+ * way again. If it comes no nearer to that place for {@link #stuckTime} (its way out is blocked), it stops giving way
+ * and the other agent gives way to it instead. An avoiding agent also gives way to one that does not avoid others and
+ * to one that gives way towards it, so the agents behind it back out in turn. Two agents without a character
+ * controller do not give way where the walkable floor across their way is as wide as both radii (they pass side by
+ * side). Two agents with character controllers wedged side by side at the mouth of such a passage, both going in,
+ * sort themselves out the same way: the one made later steps back about a metre and lets the other in first.
+ * {@link #hasArrived()} stays false meanwhile. Without {@link #avoidOthers} it never gives way.
  *
  * <p>
  * Positions are those of the entity's origin; {@link #footOffset} is how far its feet are below it (for a character
@@ -217,6 +234,36 @@ public class NavAgent extends Component {
   private float yieldTime;
   /** Seconds during which it is not asked to make room again, after it found no room to step to. */
   private float noRoomFor;
+  /** Unit direction (XZ) it wanted to walk at its last update, before avoidance; zero when it did not walk. */
+  private final Vector3f want = new Vector3f();
+  /** It gives way to an agent it met head-on (see {@link #givesWayTo}). */
+  private boolean givingWay;
+  /** The walker whose way it keeps clear while it gives way (the one it waits for to pass). */
+  private NavAgent wayRoot;
+  /** That walker's way (x, y, z triples) when it began to give way. */
+  private float[] rootWay = new float[0];
+  /** How far along {@link #rootWay} (in metres) the point is where it steps off it to give way. */
+  private float spotArc;
+  /** Its way to the place where it gives way (the last point); empty when not giving way. */
+  private final List<Vector3f> wayOut = new ArrayList<>();
+  private int wayOutNext;
+  /** Seconds it has been giving way. */
+  private float givenFor;
+  /** Nearest it has come to the place where it gives way, and the seconds since it last came 0.1 m nearer. */
+  private float outClosest;
+  private float outStalled;
+  /**
+   * The walker it stopped giving way to because its way out was blocked, and the seconds during which it does not
+   * give way to that walker again (that walker gives way to it instead).
+   */
+  private NavAgent refused;
+  private float refusedFor;
+  /** Seconds before it looks again whether it meets another agent head-on. */
+  private float headOnFor;
+  /** Decides who gives way when both would have the same way back (the agent made later gives way). */
+  private final int order = CREATED.getAndIncrement();
+  /** Number of times it began to give way to an agent it met head-on, for tests. */
+  int givesWay;
   /** Number of paths planned, for tests. */
   int plans;
   /** Number of times it started making room (see {@link #makeRoom}), for tests. */
@@ -259,6 +306,11 @@ public class NavAgent extends Component {
     this.noWideFor = 0f;
     this.wideMisses = 0;
     this.detour.clear();
+    this.givingWay = false;
+    this.wayRoot = null;
+    this.headOnFor = 0f;
+    this.refused = null;
+    this.refusedFor = 0f;
   }
 
   /** Stops where it is and forgets the destination. */
@@ -267,6 +319,8 @@ public class NavAgent extends Component {
     this.path.clear();
     this.detour.clear();
     this.yielding = false;
+    this.givingWay = false;
+    this.wayRoot = null;
     halt();
   }
 
@@ -337,6 +391,7 @@ public class NavAgent extends Component {
         this.noRoomFor -= dt;
       }
       this.velocity.zero();
+      this.want.zero();
       return;
     }
     this.sinceRepath += dt;
@@ -345,6 +400,16 @@ public class NavAgent extends Component {
     }
     if (this.cornerFor > 0f) {
       this.cornerFor -= dt;
+    }
+    if (this.headOnFor > 0f) {
+      this.headOnFor -= dt;
+    }
+    if (this.refusedFor > 0f) {
+      this.refusedFor -= dt;
+    }
+    if (this.givingWay) {
+      giveWay(dt, body);
+      return;
     }
     if (this.needsPath || this.repathInterval > 0f && this.sinceRepath >= this.repathInterval) {
       plan();
@@ -468,18 +533,35 @@ public class NavAgent extends Component {
         this.needsDetour = true; // look for a way round standing agents early
       }
     }
+    if (this.avoidOthers && this.headOnFor <= 0f
+        && (this.stalled >= this.stuckTime * 0.5f || this.sinceProgress >= this.stuckTime * 0.5f)
+        && (givesWayTo(aim) || fallsBack())) {
+      giveWay(dt, body);
+      return;
+    }
+    steer(aim, target.y, dt, body);
+  }
+
+  /**
+   * Walks one step towards {@code aim} (avoiding the others with {@link #avoidOthers}): with a character controller by
+   * steering it, else by moving the entity along the floors ({@code floorY}, the floor of the waypoint it heads for,
+   * where it finds none).
+   */
+  private void steer(Vector3f aim, float floorY, float dt, CharacterController body) {
+    final var t = entity().transform();
     this.move.set(aim.x - this.feet.x, 0f, aim.z - this.feet.z);
     final float len = this.move.length();
     if (len < 1e-5f) {
       halt();
       return;
     }
+    this.want.set(this.move.x / len, 0f, this.move.z / len);
     this.move.mul(this.speed / len);
     final boolean walking = body != null && body.isEnabled();
     // how long the chosen velocity is applied: a step, or less to stop on the target
     final float stepLen = Math.min(len, this.speed * dt) / this.speed;
     if (this.avoidOthers && this.speed > 0f) {
-      this.legFloor = target.y;
+      this.legFloor = floorY;
       avoid(walking ? dt : stepLen);
       this.legFloor = Float.NaN;
     }
@@ -502,7 +584,7 @@ public class NavAgent extends Component {
     t.position().add(this.move.x * stepLen, 0f, this.move.z * stepLen);
     this.feet.add(this.move.x * stepLen, 0f, this.move.z * stepLen);
     final float floor = this.grid.floorHeight(this.feet);
-    t.position().y += (Float.isNaN(floor) ? target.y : floor) - this.feet.y;
+    t.position().y += (Float.isNaN(floor) ? floorY : floor) - this.feet.y;
   }
 
   private void plan() {
@@ -801,6 +883,657 @@ public class NavAgent extends Component {
     }
     this.far.clear();
     this.blockerReach = radius;
+  }
+
+  // ---- giving way to an agent met head-on -------------------------------------------------------------------------
+
+  /**
+   * Gap (beyond the two radii and a character controller's skin) within which an agent walking towards it counts as
+   * meeting it head-on, in metres.
+   */
+  private static final float CONTACT = 0.15f;
+  /** How far along the other's way (in metres) it looks for a place to give way. */
+  private static final float GIVE_WAY_REACH = 15f;
+  /** How far along the way it keeps clear (in metres) a walker coming along it makes it wait on. */
+  private static final float GIVE_WAY_LOOK = 6f;
+  /** Longest wait while giving way, in times {@link #stuckTime}. */
+  private static final float GIVE_WAY_WAIT = 10f;
+  /** Ways back to a place to give way that differ by less than this (in metres) are as long. */
+  private static final float GIVE_WAY_TIE = 0.25f;
+  /** How far beyond the room an agent needs to pass it may step off the way it gives way to, in metres. */
+  private static final float GIVE_WAY_SIDE = 1f;
+  private static final AtomicInteger CREATED = new AtomicInteger();
+
+  /**
+   * Called when it has made no progress for half of {@link #stuckTime}, heading for {@code aim}: true if an agent that
+   * walks the other way stands against it (in front, within {@link #CONTACT}) and this one gives way to it (#119). Two
+   * capsules can meet in a passage too narrow to pass in (with character controllers a slot 1.2 m wide is: their
+   * skins keep them apart). Two agents without bodies do not give way where the walkable floor across their way is as
+   * wide as both radii, and it does not give way to an agent it stopped giving way to because its way out was blocked
+   * (see {@link #outBlocked}; that agent gives way to it instead). It gives way to an agent that gives way itself
+   * (unless to this one; it then keeps clear of that agent's way out and of the way that agent keeps clear) and to one
+   * that does not avoid others; between two agents that avoid, the one with the shorter way to a place off the other's
+   * way gives way (on a tie the one made later). That place is the nearest point along the other's way (up to
+   * {@link #GIVE_WAY_REACH} on from where it stands) beside which a point clear of that way by both radii,
+   * {@link #MARGIN} and a controller's skin is walkable with room all round (see {@link #roomyAt}), in straight
+   * walkable sight and clear of standing agents. It walks there and waits until the walker has passed (and the walkers
+   * coming after it along that way), at most {@link #GIVE_WAY_WAIT} times {@link #stuckTime}, then plans its way again.
+   */
+  private boolean givesWayTo(Vector3f aim) {
+    this.headOnFor = this.stuckTime * 0.25f; // looks again at most this often
+    final float dx = aim.x - this.feet.x;
+    final float dz = aim.z - this.feet.z;
+    final float len = (float) Math.sqrt(dx * dx + dz * dz);
+    if (len < 1e-5f) {
+      return false;
+    }
+    final var w = headOn(dx / len, dz / len);
+    if (w == null) {
+      return false;
+    }
+    if (this.refused == w && this.refusedFor > 0f) {
+      return false; // its way out was blocked last time: the other gives way now
+    }
+    if (!w.givingWay && skin() == 0f && w.skin() == 0f) {
+      // without bodies they pass where the walkable floor across their way is as wide as both radii
+      final var m = new Vector3f((this.feet.x + w.feet.x) * 0.5f, this.feet.y, (this.feet.z + w.feet.z) * 0.5f);
+      if (floorWidth(m, dx / len, dz / len) >= this.radius + w.radius + MARGIN * 0.5f) {
+        return false;
+      }
+    }
+    final NavAgent root;
+    final float[] way;
+    final float[] extra;
+    if (w.givingWay) {
+      if (w.wayRoot == this || w.wayRoot == null) {
+        return false; // it gives way to this one
+      }
+      root = w.wayRoot;
+      way = w.rootWay;
+      extra = w.wayOutOf();
+    } else {
+      root = w;
+      way = wayOf(w);
+      extra = null;
+    }
+    final var spot = new Vector3f();
+    final List<Vector3f> out = new ArrayList<>();
+    final float[] arc = new float[1];
+    final float cost = giveWaySearch(way, extra, spot, out, arc);
+    if (Float.isNaN(cost)) {
+      return false;
+    }
+    if (!w.givingWay && w.avoidOthers && !(w.refused == this && w.refusedFor > 0f)) {
+      final float theirs = w.giveWaySearch(wayOf(this), null, new Vector3f(), new ArrayList<>(), new float[1]);
+      if (!Float.isNaN(theirs)
+          && (cost > theirs + GIVE_WAY_TIE || cost >= theirs - GIVE_WAY_TIE && this.order < w.order)) {
+        return false; // the other gives way
+      }
+    }
+    this.givingWay = true;
+    this.givesWay++;
+    this.wayRoot = root;
+    this.rootWay = way;
+    this.spotArc = arc[0];
+    this.wayOut.clear();
+    this.wayOut.addAll(out);
+    this.wayOutNext = 0;
+    this.givenFor = 0f;
+    this.outClosest = Float.MAX_VALUE;
+    this.outStalled = 0f;
+    this.detour.clear();
+    return true;
+  }
+
+  /**
+   * The nearest agent with a destination that stands against it (within {@link #CONTACT} and a controller's skin),
+   * ahead of it in the direction (wx, wz) it heads for, on its floor, and wanted to walk towards it at its last
+   * update; null if none.
+   */
+  private NavAgent headOn(float wx, float wz) {
+    final float contact = CONTACT + skin();
+    this.neighbours.clear();
+    this.grid.agents.near(this, this.feet.x, this.feet.z, this.radius + this.grid.agents.maxRadius() + contact,
+        this.neighbours);
+    final float floor = this.grid.settings().agentHeight;
+    final var mine = new Vector3f();
+    final var theirs = new Vector3f();
+    heading(this, mine);
+    NavAgent best = null;
+    float bestDistance = Float.MAX_VALUE;
+    for (int i = 0; i < this.neighbours.size(); i++) {
+      final var a = this.neighbours.get(i);
+      if (!a.isEnabled() || !a.hasDestination) {
+        continue;
+      }
+      a.flatPosition(this.other);
+      if (Math.abs(this.other.y - this.feet.y) >= floor) {
+        continue;
+      }
+      final float ox = this.other.x - this.feet.x;
+      final float oz = this.other.z - this.feet.z;
+      final float d = (float) Math.sqrt(ox * ox + oz * oz);
+      if (d - this.radius - a.radius > contact || ox * wx + oz * wz <= 0f
+          || a.want.x * wx + a.want.z * wz > -0.3f || d >= bestDistance) {
+        continue;
+      }
+      // their paths go opposite ways (not one walking round the other, both heading into the same passage)
+      heading(a, theirs);
+      if (mine.x * theirs.x + mine.z * theirs.z > -0.3f) {
+        continue;
+      }
+      best = a;
+      bestDistance = d;
+    }
+    return best;
+  }
+
+  /**
+   * Width (in metres) of the walkable floor across the direction (ux, uz) through {@code m}: how far it reaches to
+   * either side, sampled every 5 cm up to 3 m, within a step of {@code m}'s height; 0 if {@code m} is not walkable.
+   */
+  private float floorWidth(Vector3f m, float ux, float uz) {
+    final float floorM = this.grid.floorHeight(m);
+    if (Float.isNaN(floorM)) {
+      return 0f;
+    }
+    final float tolerance = this.grid.settings().stepHeight;
+    final var q = new Vector3f();
+    float width = 0f;
+    for (int side = -1; side <= 1; side += 2) {
+      for (float d = 0.05f; d <= 3f; d += 0.05f) {
+        final float floor = this.grid.floorHeight(q.set(m.x - uz * d * side, floorM, m.z + ux * d * side));
+        if (Float.isNaN(floor) || Math.abs(floor - floorM) > tolerance) {
+          break;
+        }
+        width += 0.05f;
+      }
+    }
+    return width;
+  }
+
+  /** How far it steps back when it falls back from an agent beside it at the mouth of a passage, beyond the room. */
+  private static final float FALL_BACK = 0.3f;
+
+  /**
+   * Called when it has made no progress for half of {@link #stuckTime} and does not give way to an agent met head-on:
+   * true if it stands against an agent that walks the same way and has made no progress either, at a place where the
+   * walkable floor ahead of them is too narrow for both (two capsules wedged side by side at the mouth of a passage
+   * as wide as two of them), and this one falls back (#119). The one made later falls back, unless its fall back was
+   * blocked last time. It steps back along its own path, by both radii, {@link #MARGIN}, a controller's skin and
+   * {@link #FALL_BACK}, and waits there until the other agent is past, as when it gives way.
+   */
+  private boolean fallsBack() {
+    if (skin() == 0f) {
+      return false; // without a body it does not wedge
+    }
+    final float contact = CONTACT + skin();
+    final var mine = new Vector3f();
+    heading(this, mine);
+    if (mine.lengthSquared() < 0.5f) {
+      return false;
+    }
+    this.neighbours.clear();
+    this.grid.agents.near(this, this.feet.x, this.feet.z, this.radius + this.grid.agents.maxRadius() + contact,
+        this.neighbours);
+    final float floor = this.grid.settings().agentHeight;
+    final var theirs = new Vector3f();
+    NavAgent w = null;
+    for (int i = 0; i < this.neighbours.size() && w == null; i++) {
+      final var a = this.neighbours.get(i);
+      if (!a.isEnabled() || !a.hasDestination || a.givingWay || a.skin() == 0f
+          || a.stalled < a.stuckTime * 0.5f && a.sinceProgress < a.stuckTime * 0.5f) {
+        continue;
+      }
+      a.flatPosition(this.other);
+      if (Math.abs(this.other.y - this.feet.y) >= floor) {
+        continue;
+      }
+      final float ox = this.other.x - this.feet.x;
+      final float oz = this.other.z - this.feet.z;
+      final float d = (float) Math.sqrt(ox * ox + oz * oz);
+      heading(a, theirs);
+      if (d - this.radius - a.radius > contact || mine.x * theirs.x + mine.z * theirs.z < 0.5f
+          || Math.abs(ox * mine.x + oz * mine.z) > 0.5f * d) {
+        continue; // not beside it, walking the same way
+      }
+      w = a;
+    }
+    this.neighbours.clear();
+    if (w == null || this.refused == w && this.refusedFor > 0f) {
+      return false;
+    }
+    if (this.order < w.order && w.avoidOthers && !(w.refused == this && w.refusedFor > 0f)) {
+      return false; // the other falls back
+    }
+    // only where the floor ahead of them is too narrow for both side by side
+    final float pair = this.radius + w.radius + skin();
+    final var m = new Vector3f((this.feet.x + w.feet.x) * 0.5f, this.feet.y, (this.feet.z + w.feet.z) * 0.5f);
+    final var probe = new Vector3f();
+    boolean narrow = false;
+    for (float ahead = 0f; ahead <= 1.5f + 1e-4f && !narrow; ahead += 0.25f) {
+      probe.set(m.x + mine.x * ahead, m.y, m.z + mine.z * ahead);
+      final float width = floorWidth(probe, mine.x, mine.z);
+      narrow = width > 0f && width < pair + this.grid.settings().cellSize;
+    }
+    if (!narrow) {
+      return false;
+    }
+    // the place behind it
+    final float back = this.radius + w.radius + MARGIN + skin() + FALL_BACK;
+    final var c = new Vector3f(this.feet.x - mine.x * back, this.feet.y, this.feet.z - mine.z * back);
+    final float floorC = this.grid.floorHeight(c);
+    if (Float.isNaN(floorC)) {
+      return false;
+    }
+    c.y = floorC;
+    if (!roomyAt(c) || !this.grid.walkableLine(this.feet, c) || !clearOfAgents(c)) {
+      return false; // not where others crowd behind it
+    }
+    this.givingWay = true;
+    this.givesWay++;
+    this.wayRoot = w;
+    this.rootWay = wayOf(w);
+    this.spotArc = arcOf(c.x, c.z, this.rootWay, new float[1]);
+    this.wayOut.clear();
+    this.wayOut.add(c);
+    this.wayOutNext = 0;
+    this.givenFor = 0f;
+    this.outClosest = Float.MAX_VALUE;
+    this.outStalled = 0f;
+    this.detour.clear();
+    return true;
+  }
+
+  /** Distance along an agent's path over which {@link #heading} measures where the path goes, in metres. */
+  private static final float HEADING_REACH = 2f;
+
+  /**
+   * Sets {@code out} to the unit direction (XZ) in which {@code a}'s path goes: from its feet to the point
+   * {@link #HEADING_REACH} along its path's remaining waypoints (not a detour round other agents), or the path's end;
+   * for an agent giving way, the direction it walks.
+   */
+  private static void heading(NavAgent a, Vector3f out) {
+    if (a.givingWay) {
+      out.set(a.want); // it walks its way out
+      return;
+    }
+    float px = a.feet.x;
+    float pz = a.feet.z;
+    float left = HEADING_REACH;
+    for (int k = Math.max(a.next, 0); k < a.path.size() && left > 0f; k++) {
+      final var q = a.path.get(k);
+      final float l = (float) Math.hypot(q.x - px, q.z - pz);
+      if (l >= left) {
+        px += (q.x - px) * left / l;
+        pz += (q.z - pz) * left / l;
+        break;
+      }
+      left -= l;
+      px = q.x;
+      pz = q.z;
+    }
+    out.set(px - a.feet.x, 0f, pz - a.feet.z);
+    final float len = out.length();
+    if (len > 1e-5f) {
+      out.div(len);
+    } else {
+      out.set(a.want);
+    }
+  }
+
+  /**
+   * Looks along {@code way} (x, y, z triples: the way of the walker it gives way to), from the point nearest to it
+   * onwards, for the nearest place to give way (see {@link #givesWayTo}), also clear of {@code extra} if not null.
+   * Returns how far it has to walk there (along the way, then to the side), and sets {@code spot}, {@code out} (its way
+   * there) and {@code arc[0]} (how far along the way it steps off); NaN if there is none.
+   */
+  private float giveWaySearch(float[] way, float[] extra, Vector3f spot, List<Vector3f> out, float[] arc) {
+    final int n = way.length / 3;
+    if (n < 2) {
+      return Float.NaN;
+    }
+    // the point of the way nearest to it, and the way's length
+    final float s0 = arcOf(this.feet.x, this.feet.z, way, new float[1]);
+    float along = 0f;
+    for (int i = 1; i < n; i++) {
+      along += (float) Math.hypot(way[3 * i] - way[3 * i - 3], way[3 * i + 2] - way[3 * i - 1]);
+    }
+    final float need = this.radius + this.grid.agents.maxRadius() + MARGIN + skin();
+    final float step = this.grid.settings().cellSize * 0.5f;
+    final var p = new Vector3f();
+    final var c = new Vector3f();
+    int seg = 1;
+    float segStart = 0f;
+    for (float s = s0; s <= s0 + GIVE_WAY_REACH && s <= along + 1e-4f; s += step) {
+      // the point s along the way, and the way's direction there
+      float l = (float) Math.hypot(way[3 * seg] - way[3 * seg - 3], way[3 * seg + 2] - way[3 * seg - 1]);
+      while (segStart + l < s && seg < n - 1) {
+        segStart += l;
+        seg++;
+        l = (float) Math.hypot(way[3 * seg] - way[3 * seg - 3], way[3 * seg + 2] - way[3 * seg - 1]);
+      }
+      if (l < 1e-5f) {
+        continue;
+      }
+      final float t = Math.min(1f, (s - segStart) / l);
+      final float ux = (way[3 * seg] - way[3 * seg - 3]) / l;
+      final float uz = (way[3 * seg + 2] - way[3 * seg - 1]) / l;
+      p.set(way[3 * seg - 3] + (way[3 * seg] - way[3 * seg - 3]) * t,
+          way[3 * seg - 2] + (way[3 * seg + 1] - way[3 * seg - 2]) * t,
+          way[3 * seg - 1] + (way[3 * seg + 2] - way[3 * seg - 1]) * t);
+      final float floorP = this.grid.floorHeight(p);
+      if (Float.isNaN(floorP)) {
+        continue;
+      }
+      p.y = floorP;
+      for (float d = need; d <= need + GIVE_WAY_SIDE + 1e-4f; d += 0.1f) {
+        for (int side = -1; side <= 1; side += 2) {
+          c.set(p.x - uz * d * side, p.y, p.z + ux * d * side);
+          final float floorC = this.grid.floorHeight(c);
+          if (Float.isNaN(floorC)) {
+            continue;
+          }
+          c.y = floorC;
+          if (wayDistance3(c.x, c.z, way) < need || extra != null && wayDistance3(c.x, c.z, extra) < need
+              || !roomyAt(c) || !this.grid.walkableLine(p, c) || !clearOfStanding(c)) {
+            continue;
+          }
+          spot.set(c);
+          out.clear();
+          float a = 0f;
+          for (int i = 1; i < n && a < s; i++) {
+            a += (float) Math.hypot(way[3 * i] - way[3 * i - 3], way[3 * i + 2] - way[3 * i - 1]);
+            if (a > s0 + 1e-3f && a < s) {
+              out.add(new Vector3f(way[3 * i], way[3 * i + 1], way[3 * i + 2]));
+            }
+          }
+          out.add(new Vector3f(p));
+          out.add(new Vector3f(c));
+          arc[0] = s;
+          return s - s0 + d;
+        }
+      }
+    }
+    return Float.NaN;
+  }
+
+  /**
+   * True if the floor is walkable within half a cell of {@code c} all round, within half a step of {@code c}'s height.
+   * A walkable cell only promises that an agent fits at its centre: a point near its edge may be closer to a wall than
+   * the agent's radius (in a slot 1.2 m wide and two cells of 0.5 m, a point 0.46 m off the middle is on a walkable
+   * cell but a capsule there reaches into the wall), or to the edge of a walkway or stairs it could be pushed off.
+   */
+  private boolean roomyAt(Vector3f c) {
+    final float h = this.grid.settings().cellSize * 0.5f;
+    final float dy = this.grid.settings().stepHeight * 0.5f;
+    final var q = new Vector3f();
+    for (int i = -1; i <= 1; i++) {
+      for (int j = -1; j <= 1; j++) {
+        if (i == 0 && j == 0) {
+          continue;
+        }
+        final float floor = this.grid.floorHeight(q.set(c.x + i * h, c.y, c.z + j * h));
+        if (Float.isNaN(floor) || Math.abs(floor - c.y) > dy) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  /** True if no other agent (on its floor) is within the two radii and {@link #MARGIN} of {@code c}. */
+  private boolean clearOfAgents(Vector3f c) {
+    this.far.clear();
+    this.grid.agents.near(this, c.x, c.z, this.radius + this.grid.agents.maxRadius() + MARGIN, this.far);
+    final float floor = this.grid.settings().agentHeight;
+    final var q = new Vector3f();
+    for (final var a : this.far) {
+      if (!a.isEnabled()) {
+        continue;
+      }
+      a.flatPosition(q);
+      final float r = this.radius + a.radius + MARGIN;
+      if (Math.abs(q.y - c.y) < floor && (q.x - c.x) * (q.x - c.x) + (q.z - c.z) * (q.z - c.z) < r * r) {
+        this.far.clear();
+        return false;
+      }
+    }
+    this.far.clear();
+    return true;
+  }
+
+  /** True if no standing agent (on its floor) is within the two radii and {@link #MARGIN} of {@code c}. */
+  private boolean clearOfStanding(Vector3f c) {
+    this.far.clear();
+    this.grid.agents.near(this, c.x, c.z, this.radius + this.grid.agents.maxRadius() + MARGIN, this.far);
+    final float floor = this.grid.settings().agentHeight;
+    final var q = new Vector3f();
+    for (final var a : this.far) {
+      if (!a.isEnabled() || !standing(a)) {
+        continue;
+      }
+      a.flatPosition(q);
+      final float r = this.radius + a.radius + MARGIN;
+      if (Math.abs(q.y - c.y) < floor && (q.x - c.x) * (q.x - c.x) + (q.z - c.z) * (q.z - c.z) < r * r) {
+        this.far.clear();
+        return false;
+      }
+    }
+    this.far.clear();
+    return true;
+  }
+
+  /**
+   * The way {@code a} walks (x, y, z triples): from its feet along the rest of its detour, if any, then along its
+   * path's remaining waypoints, up to {@link #GIVE_WAY_REACH} and {@link #GIVE_WAY_LOOK} long.
+   */
+  private static float[] wayOf(NavAgent a) {
+    final List<Vector3f> points = new ArrayList<>();
+    points.add(a.feet);
+    for (int j = a.detourNext; j < a.detour.size(); j++) {
+      points.add(a.detour.get(j));
+    }
+    final int from = a.detourNext < a.detour.size() ? Math.max(a.next, a.detourJoins) : a.next;
+    for (int k = Math.max(from, 0); k < a.path.size(); k++) {
+      points.add(a.path.get(k));
+    }
+    return toWay(points, 0, GIVE_WAY_REACH + GIVE_WAY_LOOK);
+  }
+
+  /** Its way to the place where it gives way, from its feet (x, y, z triples). */
+  private float[] wayOutOf() {
+    final List<Vector3f> points = new ArrayList<>();
+    points.add(this.feet);
+    for (int j = this.wayOutNext; j < this.wayOut.size(); j++) {
+      points.add(this.wayOut.get(j));
+    }
+    return toWay(points, 0, Float.MAX_VALUE);
+  }
+
+  /** The points from {@code from} on as x, y, z triples, cut off where the way is {@code most} metres long. */
+  private static float[] toWay(List<Vector3f> points, int from, float most) {
+    final float[] way = new float[(points.size() - from) * 3];
+    int n = 0;
+    float len = 0f;
+    for (int i = from; i < points.size(); i++) {
+      final var q = points.get(i);
+      if (n > 0) {
+        len += (float) Math.hypot(q.x - way[3 * n - 3], q.z - way[3 * n - 1]);
+      }
+      way[3 * n] = q.x;
+      way[3 * n + 1] = q.y;
+      way[3 * n + 2] = q.z;
+      n++;
+      if (len >= most) {
+        break;
+      }
+    }
+    return n * 3 == way.length ? way : Arrays.copyOf(way, n * 3);
+  }
+
+  /** Distance (XZ) from (px, pz) to the polyline of x, y, z triples {@code way}. */
+  private static float wayDistance3(float px, float pz, float[] way) {
+    final int n = way.length / 3;
+    float best = n > 0 ? (float) Math.hypot(px - way[0], pz - way[2]) : Float.MAX_VALUE;
+    for (int i = 1; i < n; i++) {
+      best = Math.min(best, segmentDistance(px, pz, way[3 * i - 3], way[3 * i - 1], way[3 * i], way[3 * i + 2]));
+    }
+    return best;
+  }
+
+  /**
+   * How far along {@code way} (x, y, z triples) the point nearest to (px, pz) is, and (in {@code off[0]}) how far
+   * (px, pz) is from it.
+   */
+  private static float arcOf(float px, float pz, float[] way, float[] off) {
+    final int n = way.length / 3;
+    float best = Float.MAX_VALUE;
+    float arc = 0f;
+    float along = 0f;
+    for (int i = 1; i < n; i++) {
+      final float ax = way[3 * i - 3];
+      final float az = way[3 * i - 1];
+      final float sx = way[3 * i] - ax;
+      final float sz = way[3 * i + 2] - az;
+      final float l2 = sx * sx + sz * sz;
+      final float l = (float) Math.sqrt(l2);
+      final float t = l2 > 0f ? Math.max(0f, Math.min(1f, ((px - ax) * sx + (pz - az) * sz) / l2)) : 0f;
+      final float d = (float) Math.hypot(px - ax - sx * t, pz - az - sz * t);
+      if (d < best) {
+        best = d;
+        arc = along + l * t;
+      }
+      along += l;
+    }
+    off[0] = best;
+    return arc;
+  }
+
+  /**
+   * One update of giving way: once the walker it gives way to has passed (and no other walker comes after it along
+   * that way), or after {@link #GIVE_WAY_WAIT} times {@link #stuckTime}, it plans its own way again; until then it
+   * walks to the place where it gives way and waits there.
+   */
+  private void giveWay(float dt, CharacterController body) {
+    this.givenFor += dt;
+    final boolean blocked = outBlocked(dt);
+    if (blocked) {
+      this.refused = this.wayRoot;
+      this.refusedFor = GIVE_WAY_WAIT * this.stuckTime;
+    }
+    if (blocked || wayPassed() || this.givenFor > GIVE_WAY_WAIT * this.stuckTime) {
+      this.givingWay = false;
+      this.wayRoot = null;
+      this.wayOut.clear();
+      this.needsPath = true;
+      this.cornerPlan = false;
+      this.stalled = 0f;
+      this.watchdog = this.stuckTime;
+      this.closest = Float.MAX_VALUE;
+      this.wayClosest = Float.MAX_VALUE;
+      this.sinceProgress = 0f;
+      this.bestDistance = Float.MAX_VALUE;
+      this.waited = 0f;
+      this.headOnFor = this.stuckTime;
+      this.detour.clear();
+      halt();
+      return;
+    }
+    while (this.wayOutNext < this.wayOut.size() - 1 && flat(this.wayOut.get(this.wayOutNext)) <= this.waypointRadius) {
+      this.wayOutNext++;
+    }
+    // heads straight for the furthest point of its way out in walkable sight: it backs out from where it stands
+    // rather than first stepping onto the other's line (where that one stands when they are abreast)
+    for (int j = this.wayOut.size() - 1; j > this.wayOutNext; j--) {
+      if (this.grid.walkableLine(this.feet, this.wayOut.get(j))) {
+        this.wayOutNext = j;
+        break;
+      }
+    }
+    if (this.wayOutNext >= this.wayOut.size()) {
+      halt(); // there: waits
+      return;
+    }
+    final var aim = this.wayOut.get(this.wayOutNext);
+    if (this.wayOutNext == this.wayOut.size() - 1 && flat(aim) <= Math.max(this.stopDistance, 0.05f)) {
+      this.wayOutNext = this.wayOut.size();
+      halt();
+      return;
+    }
+    steer(aim, aim.y, dt, body);
+  }
+
+  /**
+   * True if it walks to the place where it gives way but has come no 0.1 m nearer to it for {@link #stuckTime}: its way
+   * out is blocked (by the walker it gives way to or another agent), so it stops giving way to that walker (#119).
+   */
+  private boolean outBlocked(float dt) {
+    if (this.wayOutNext >= this.wayOut.size() || this.wayOut.isEmpty()) {
+      return false; // there: waits
+    }
+    final float d = flat(this.wayOut.get(this.wayOut.size() - 1));
+    if (d < this.outClosest - 0.1f) {
+      this.outClosest = d;
+      this.outStalled = 0f;
+      return false;
+    }
+    this.outStalled += dt;
+    return this.outStalled >= this.stuckTime;
+  }
+
+  /**
+   * True if the walker it gives way to has passed the place where it gives way (it got more than the room to pass
+   * beyond it along the way it had, or it no longer walks) and no other walker comes along that way within
+   * {@link #GIVE_WAY_LOOK} before that place; one that does becomes the walker it waits for.
+   */
+  private boolean wayPassed() {
+    final float need = this.radius + this.grid.agents.maxRadius() + MARGIN + skin();
+    final float[] off = new float[1];
+    final var root = this.wayRoot;
+    if (root != null && root.isEnabled() && root.hasDestination && !root.givingWay && root.entity() != null) {
+      root.flatPosition(this.other);
+      final float arc = arcOf(this.other.x, this.other.z, this.rootWay, off);
+      if (arc <= this.spotArc + need && off[0] <= need + GIVE_WAY_SIDE) {
+        return false;
+      }
+    }
+    // the next walker coming along that way
+    this.far.clear();
+    this.grid.agents.near(this, this.feet.x, this.feet.z, GIVE_WAY_LOOK + need + GIVE_WAY_SIDE, this.far);
+    final float floor = this.grid.settings().agentHeight;
+    for (final var a : this.far) {
+      if (a == root || !a.isEnabled() || !a.hasDestination || a.givingWay) {
+        continue;
+      }
+      a.flatPosition(this.other);
+      if (Math.abs(this.other.y - this.feet.y) >= floor) {
+        continue;
+      }
+      final float arc = arcOf(this.other.x, this.other.z, this.rootWay, off);
+      if (off[0] > need || arc > this.spotArc + need || arc < this.spotArc - GIVE_WAY_LOOK) {
+        continue;
+      }
+      // walking along the way, not against it
+      final int n = this.rootWay.length / 3;
+      float along = 0f;
+      for (int i = 1; i < n; i++) {
+        final float sx = this.rootWay[3 * i] - this.rootWay[3 * i - 3];
+        final float sz = this.rootWay[3 * i + 2] - this.rootWay[3 * i - 1];
+        final float l = (float) Math.sqrt(sx * sx + sz * sz);
+        if (along + l >= arc || i == n - 1) {
+          if (l > 1e-5f && (a.want.x * sx + a.want.z * sz) / l > 0.5f) {
+            this.far.clear();
+            this.wayRoot = a;
+            return false;
+          }
+          break;
+        }
+        along += l;
+      }
+    }
+    this.far.clear();
+    return true;
   }
 
   // ---- making room ------------------------------------------------------------------------------------------------
@@ -1643,6 +2376,7 @@ public class NavAgent extends Component {
 
   private void halt() {
     this.velocity.zero();
+    this.want.zero();
     final var body = entity().findOrNull(CharacterController.class);
     if (body != null) {
       body.walk(0f, 0f);
