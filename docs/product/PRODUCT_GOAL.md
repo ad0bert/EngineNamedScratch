@@ -18,7 +18,8 @@ Linux.
 - [ ] Character controller and navigation edge cases, in this order:
   1. The v0.15.1 known issues: characters stuck on slightly leaning walls (#126), the slide speed lost on
      `restore` (#124), agents meeting head-on in passages two capsules wide (#119), and physics robustness: far
-     bodies (#129) and one NaN body spreading to others (#132).
+     bodies (#129), unlimited ray casts hitting capsules and cylinders they only pass near (#141, first), and one
+     NaN body spreading to others (#132).
   2. Parked: capsule agents freezing next to a wall on a detour (#80), leaving a group that shut an agent in (#85),
      the stair-side hop (#86).
 - [ ] Close the gaps a game built on the engine (a 3D platformer, issues #90-#108) ran into, small and general first:
